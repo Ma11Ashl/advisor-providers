@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.57
+// @version      1.0.85
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -15,6 +15,7 @@
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @grant        GM_deleteValue
 // @run-at       document-idle
 // @noframes
@@ -358,6 +359,11 @@
       const readDate = label => fields.get(label)?.match(/^\d{4}-\d{2}-\d{2}(?=T)/u)?.[0];
       const earliest = readDate('Ближайший доступный интервал, начало');
       const selected = readDate('Выбранный интервал, начало');
+      const slotTime = label => fields.get(label)?.match(/^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})/u);
+      const start = slotTime('Выбранный интервал, начало');
+      const finish = slotTime('Выбранный интервал, окончание');
+      const displayTime = ([, hours, minutes]) => minutes === '00' ? String(Number(hours)) : hours + ':' + minutes;
+      const selectedTime = start && finish ? displayTime(start) + '-' + displayTime(finish) : '';
       const generatedComment = buildMgtsComment(fields);
       const comments = [fields.get('Комментарий к предзаказу'), fields.get('Комментарий к наряду')]
         .filter(Boolean);
@@ -377,7 +383,7 @@
         generatedComment,
         switches: { mobile: mobile || undefined, tv: tv || undefined },
         details: {
-          name, mainPhone, earliest, selected, comment, cameras: cameras || undefined, mnp,
+          name, mainPhone, earliest, selected, selectedTime, comment, cameras: cameras || undefined, mnp,
           router: fields.get('Условия роутера'), tvBox: fields.get('Условия ТВ-приставки'),
         },
       };
@@ -434,11 +440,15 @@
     return merged === existing ? previous : merged;
   }
 
-  function appendAdvisorComment(comment, number, path, provider = 'МТС', generatedComment = '') {
-    if ((!comment && !number && !generatedComment) || location.pathname !== path) return;
+  function appendAdvisorComment(comment, number, path, provider = 'МТС', generatedComment = '', selectedTime = '') {
+    const timePattern = /^\d{1,2}(?::\d{2})?-\d{1,2}(?::\d{2})?$/u;
+    const slotLine = /^Время подключения: \d{1,2}(?::\d{2})?-\d{1,2}(?::\d{2})?$/u;
+    const time = timePattern.test(selectedTime) ? selectedTime : '';
+    if ((!comment && !number && !generatedComment && !time) || location.pathname !== path) return;
     const field = advisorField('Комментарий');
     if (!field || field.disabled || field.readOnly) return;
     let value = field.value;
+    if (time) value = value.split(/\r?\n/u).filter(line => !slotLine.test(line)).join('\n');
     if (generatedComment) {
       const lines = value.split(/\r?\n/u);
       const index = lines.findIndex(line => line.startsWith(mgtsCommentPrefix));
@@ -450,6 +460,7 @@
     } else {
       value = mergeAdvisorComment(value, comment, number, provider);
     }
+    if (time) value = [value, 'Время подключения: ' + time].filter(Boolean).join('\n');
     if (value === field.value) return;
     const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, value);
@@ -493,34 +504,136 @@
       label?.closest('.MuiFormControl-root')?.querySelector('[role="combobox"], input, textarea');
   }
 
-  async function chooseAdvisorOption(label, expected, path) {
-    const input = advisorField(label);
-    if (!input || input.disabled) return false;
-    const normalize = (value) => value.split(' [')[0].trim().toLocaleLowerCase('ru');
-    if (normalize(input.value ?? input.textContent) === normalize(expected)) return true;
-
-    const toggle = input.closest('.MuiAutocomplete-root')?.querySelector('.MuiAutocomplete-popupIndicator');
-    if (input.getAttribute('aria-expanded') !== 'true') {
-      if (toggle) toggle.click();
-      else if (input.getAttribute('role') === 'combobox') {
-        input.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-      } else return false;
-    }
-
-    for (let attempt = 0; attempt < 20 && location.pathname === path; attempt++) {
+  async function chooseAdvisorOption(label, expected, path, { chooseAlternative = false, waitForReload = false } = {}) {
+    const normalize = value => value.trim().toLocaleLowerCase('ru')
+      .replace(/ё/gu, 'е').replace(/\s+/gu, ' ').split(' [')[0];
+    const wanted = normalize(expected);
+    const started = Date.now();
+    let openAgainAt = 0;
+    let clicked;
+    let alternative;
+    const deadline = started + (waitForReload ? 9000 : 6000);
+    while (Date.now() < deadline && location.pathname === path) {
       const current = advisorField(label);
-      const list = document.getElementById(current?.getAttribute('aria-controls'));
-      const matches = Array.from(list?.querySelectorAll('[role="option"]') ?? [])
-        .filter((option) => option.getAttribute('aria-disabled') !== 'true' &&
-          normalize(option.textContent) === normalize(expected));
-      const option = label === 'Тариф' || matches.length === 1 ? matches[0] : undefined;
-      if (option) {
-        option.click();
+      if (!current || current.disabled || current.getAttribute('aria-disabled') === 'true') {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        continue;
+      }
+      const selected = normalize(current.selectedOptions?.[0]?.textContent ?? current.value ?? current.textContent);
+      if (chooseAlternative && current instanceof HTMLSelectElement) {
+        const option = Array.from(current.options).find(item =>
+          item.value && !item.disabled && normalize(item.textContent) !== wanted && item.value !== current.value);
+        if (!option) return false;
+        current.value = option.value;
+        current.dispatchEvent(new Event('change', { bubbles: true }));
         return true;
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (chooseAlternative ? alternative && selected === alternative : selected === wanted) return true;
+      const autocomplete = current.closest('.MuiAutocomplete-root');
+      // MUI keeps the popup open for "No options" without exposing a listbox.
+      const expanded = current.getAttribute('aria-expanded') === 'true' ||
+        autocomplete?.classList.contains('Mui-expanded');
+      const listId = current.getAttribute('aria-controls') || current.getAttribute('aria-owns') ||
+        autocomplete?.getAttribute('aria-owns') ||
+        (expanded && current.id ? current.id + '-listbox' : '');
+      const list = listId ? document.getElementById(listId) : null;
+      if (!waitForReload && (label === 'Тариф' || label === 'Тип тарифа') &&
+          expanded && !list && Date.now() - started >= 450 &&
+          Array.from(document.querySelectorAll('.MuiAutocomplete-noOptions'))
+            .some(message => message.getClientRects().length)) {
+        autocomplete?.querySelector('.MuiAutocomplete-popupIndicator')?.click();
+        current.blur();
+        return false;
+      }
+      if (!list && !expanded && Date.now() >= openAgainAt) {
+        openAgainAt = Date.now() + 300;
+        current.focus();
+        if (current instanceof HTMLSelectElement) {
+          const option = Array.from(current.options).find(item => !item.disabled && normalize(item.textContent) === wanted);
+          if (!option) return false;
+          current.value = option.value;
+          current.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        }
+        const toggle = autocomplete?.querySelector('.MuiAutocomplete-popupIndicator');
+        if (toggle) toggle.click();
+        else if (current.matches('[role="combobox"], .MuiSelect-select')) {
+          current.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        }
+      }
+      const matches = Array.from(list?.querySelectorAll('[role="option"]') ?? []).filter((option) => {
+        if (option.getAttribute('aria-disabled') === 'true') return false;
+        const name = normalize(option.textContent);
+        return chooseAlternative ? name && name !== wanted && name !== selected && !/^(?:[-–—]+|не выбран|выберите)/u.test(name)
+          : name === wanted;
+      });
+      const option = chooseAlternative || label === 'Тариф' || matches.length === 1 ? matches[0] : undefined;
+      if (option && option !== clicked) {
+        clicked = option;
+        if (chooseAlternative) alternative = normalize(option.textContent);
+        option.click();
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
     return false;
+  }
+
+  async function chooseAdvisorTariff(provider, type, tariff, path) {
+    const providerLabel = 'Подключаемый провайдер';
+    let providerSelected = await chooseAdvisorOption(providerLabel, provider, path);
+    let typeSelected = false;
+    let tariffSelected = false;
+    for (let attempt = 0; providerSelected && location.pathname === path; attempt++) {
+      const searchOptions = { waitForReload: attempt > 0 };
+      typeSelected = !type || await chooseAdvisorOption('Тип тарифа', type, path, searchOptions);
+      tariffSelected = !tariff || (typeSelected && await chooseAdvisorOption('Тариф', tariff, path, searchOptions));
+      if ((typeSelected && tariffSelected) || !tariff || attempt === 2 || location.pathname !== path) break;
+
+      for (const label of ['Тариф', 'Тип тарифа']) {
+        const field = advisorField(label);
+        field?.closest('.MuiAutocomplete-root.Mui-expanded')?.querySelector('.MuiAutocomplete-popupIndicator')?.click();
+        field?.blur();
+      }
+      const switched = await chooseAdvisorOption(providerLabel, provider, path, { chooseAlternative: true });
+      providerSelected = await chooseAdvisorOption(providerLabel, provider, path);
+      if (!switched) break;
+    }
+    return { providerSelected, typeSelected, tariffSelected };
+  }
+
+  const advisorUsageEmailKey = 'advisor-usage-email';
+  const validAdvisorUsageEmail = value => /^[^\s@]+@(?:bestcallcenter\.ru|101internet\.ru)$/iu.test(value);
+
+  function advisorUsageEmail() {
+    return GM_getValue(advisorUsageEmailKey, '');
+  }
+
+  function recordAdvisorInsert() {
+    const email = advisorUsageEmail();
+    if (!validAdvisorUsageEmail(email)) return;
+    const key = 'advisor-usage-insert:' + email;
+    GM_setValue(key, GM_getValue(key, 0) + 1);
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Advisor: регистрация для статистики', () => {
+      const result = window.prompt(
+        'Введите рабочую почту. Скрипт сохранит её и будет считать нажатия «Вставить данные заявки» в этом профиле. Пустое поле отключает учёт.',
+        advisorUsageEmail(),
+      );
+      if (result === null) return;
+      const email = result.trim().toLowerCase();
+      if (email && !validAdvisorUsageEmail(email)) {
+        window.alert('Укажите почту @bestcallcenter.ru или @101internet.ru.');
+        return;
+      }
+      GM_setValue(advisorUsageEmailKey, email);
+    });
+    GM_registerMenuCommand('Advisor: число нажатий «Вставить»', () => {
+      const email = advisorUsageEmail();
+      window.alert(email ? email + '\nНажатий: ' + GM_getValue('advisor-usage-insert:' + email, 0)
+        : 'Укажите рабочую почту через меню Tampermonkey.');
+    });
   }
 
   function installAdvisorImport() {
@@ -542,10 +655,22 @@
       button.textContent = 'Вставить данные заявки';
       button.style.cssText = 'margin:4px 0;padding:4px 8px;cursor:pointer';
       button.addEventListener('click', async () => {
+        try {
+          recordAdvisorInsert();
+        } catch (error) {
+          console.warn('[Advisor] Не удалось записать нажатие.', error);
+        }
         const path = location.pathname;
         button.disabled = true;
         try {
-          const payload = parseOrderClipboard(await navigator.clipboard.readText());
+          let clipboard;
+          try {
+            clipboard = await navigator.clipboard.readText();
+          } catch {
+            window.alert('Advisor не смог прочитать буфер обмена. Проверьте разрешение браузера.');
+            return;
+          }
+          const payload = parseOrderClipboard(clipboard);
           if (!payload) {
             window.alert('В буфере нет данных заявки МТС, МГТС или Ростелекома. Скопируйте заявку в кабинете провайдера.');
             return;
@@ -577,14 +702,12 @@
           }
 
           if (payload.provider === 'МГТС') {
-            const providerSelected = await chooseAdvisorOption('Подключаемый провайдер', 'МТС', path);
-            const typeSelected = !payload.type || (providerSelected &&
-              await chooseAdvisorOption('Тип тарифа', payload.type, path));
-            const tariffSelected = !payload.tariffName || (providerSelected && typeSelected &&
-              await chooseAdvisorOption('Тариф', payload.tariffName, path));
+            const { providerSelected, typeSelected, tariffSelected } =
+              await chooseAdvisorTariff('МТС', payload.type, payload.tariffName, path);
             if (location.pathname !== path) return;
             applyAdvisorSwitches(payload.switches);
-            appendAdvisorComment(payload.details.comment, number, path, 'МГТС', payload.generatedComment);
+            appendAdvisorComment(payload.details.comment, number, path, 'МГТС', payload.generatedComment,
+              payload.details.selectedTime);
             await fillAdvisorDetails(payload.details, path);
             if (location.pathname === path) {
               if (!providerSelected) window.alert('Выберите вручную провайдера МТС.');
@@ -598,22 +721,20 @@
           const switches = mtsTariffSwitches(tariff?.name) ?? (payload?.details?.tvBox ? { tv: true } : undefined);
           if (!tariff?.name) {
             if (switches && location.pathname === path) applyAdvisorSwitches(switches);
-            appendAdvisorComment(payload.details?.comment, number, path);
+            appendAdvisorComment(payload.details?.comment, number, path, 'МТС', '', payload.details?.selectedTime);
             if (payload?.details) await fillAdvisorDetails(payload.details, path);
             return;
           }
-          const providerSelected = await chooseAdvisorOption('Подключаемый провайдер', 'МТС', path);
-          const typeSelected = providerSelected && (!tariff.type ||
-            await chooseAdvisorOption('Тип тарифа', tariff.type, path));
-          const selected = typeSelected && await chooseAdvisorOption('Тариф', tariff.name, path);
+          const { tariffSelected } = await chooseAdvisorTariff('МТС', tariff.type, tariff.name, path);
           if (switches && location.pathname === path) applyAdvisorSwitches(switches);
-          appendAdvisorComment(payload.details?.comment, number, path);
+          appendAdvisorComment(payload.details?.comment, number, path, 'МТС', '', payload.details?.selectedTime);
           if (payload.details) await fillAdvisorDetails(payload.details, path);
-          if (!selected && location.pathname === path) {
+          if (!tariffSelected && location.pathname === path) {
             window.alert('Выберите тариф вручную: ' + tariff.name);
           }
-        } catch {
-          window.alert('Не удалось вставить данные заявки. Проверьте буфер и разрешение браузера для Advisor.');
+        } catch (error) {
+          console.error('[Advisor] Ошибка заполнения заявки.', error);
+          window.alert('Advisor не смог заполнить заявку. Проверьте заполненные поля и повторите вставку.');
         } finally {
           button.disabled = false;
         }
@@ -727,6 +848,7 @@
 
     const active = document.querySelector('[data-testid^="time-slot-picker-"][class*="TimeSlotPicker_hour__active"]');
     const slot = active?.getAttribute('data-testid').match(/-index-(\d+)$/u)?.[1];
+    const time = active?.textContent.trim().match(/^(\d{1,2}(?::\d{2})?)\s*[•·–—-]\s*(\d{1,2}(?::\d{2})?)$/u);
     return {
       name: ['lastname', 'firstname', 'secondname'].map((part) => value('input-order-client-' + part + '-input')).filter(Boolean).join(' '),
       mainPhone: normalizePhone(value('input-order-client-phone-input')),
@@ -734,6 +856,7 @@
       comment: value('order-comment-calculator-comment'),
       earliest: slotDate('1'),
       selected: slotDate(slot),
+      selectedTime: time ? time[1] + '-' + time[2] : '',
       router: purchaseMode(/роутер/iu, 'Отказ'),
       tvBox: purchaseMode(/тв[-\s]оборудование|тв[-\s]приставка/iu, ''),
       cameras: equipment.filter((item) => /камера/iu.test(item.name)).reduce((total, item) => total + item.count, 0),
@@ -995,15 +1118,15 @@
         if (suggestion.isConnected && field.value === address.query) {
           suggestion.click();
         }
-        timer = window.setTimeout(check, 350);
+        timer = window.setTimeout(check, 250);
         return;
       }
 
-      timer = window.setTimeout(check, 100);
+      timer = window.setTimeout(check, 50);
     }
 
     field.addEventListener('input', cancelOnEdit);
-    timer = window.setTimeout(check, 100);
+    check();
   }
 
   function addButton() {
@@ -1180,7 +1303,7 @@
         do {
             const result = find();
             if (result) return result;
-            await new Promise(resolve => setTimeout(resolve, 100));
+            await new Promise(resolve => setTimeout(resolve, 50));
         } while (Date.now() < deadline);
         throw new Error(message);
     }
@@ -1220,6 +1343,7 @@
         };
         if (!getDropdown()) selection.click();
         const dropdown = await waitFor(getDropdown, 'Не открылся список «' + name + '».');
+        const priorMessage = dropdown.querySelector('.select2-results__message');
         if (query) {
             const input = dropdown.querySelector('.select2-search__field');
             if (input) {
@@ -1229,13 +1353,19 @@
         }
 
         const option = await waitFor(() => {
-            const options = getDropdown()?.querySelectorAll(
+            const currentDropdown = getDropdown();
+            const options = currentDropdown?.querySelectorAll(
                 '.select2-results__option:not(.select2-results__message):not([aria-disabled="true"])'
             ) || [];
             const matches = [...options].filter(element =>
                 visible(element) && key(element.textContent) === expectedKey);
             const choices = key === cityKey ? preferExactCity(matches, expected) : matches;
             if (choices.length > 1) throw new Error('В списке «' + name + '» несколько совпадений.');
+            const message = currentDropdown?.querySelector('.select2-results__message');
+            if (!choices.length && message && message !== priorMessage &&
+                /^(?:совпадений не найдено|нет результатов|ничего не найдено)[.!]?$/iu.test(message.textContent.trim())) {
+                throw new Error('МГТС не нашёл «' + expected + '» в поле «' + name + '».');
+            }
             return choices[0];
         }, 'В списке «' + name + '» нет точного совпадения: ' + expected + '.');
         option.click();
@@ -1742,6 +1872,11 @@
     .replace(/^(.+?)\s+(?:республика|респ\.?)$/u, 'республика $1')
     .replace(/^респ\.?\s+/u, 'республика ');
   const regionDirectory = new Map([...addressRegions].map(([label, record]) => [regionKey(label), record]));
+  const northwestRegions = new Set([
+    'Архангельская область', 'Вологодская область', 'Калининградская область',
+    'Республика Карелия', 'Республика Коми', 'Ленинградская область',
+    'Мурманская область', 'Новгородская область', 'Псковская область', 'Санкт-Петербург',
+  ].map(regionKey));
 
   function parseAddress(text) {
     const fields = parseAddressFields(text);
@@ -1753,18 +1888,19 @@
     const isArea = /(?:^|\s)(?:область|обл\.?|край|республика|округ)(?:\s|$)/iu.test(sourceRegion);
     const city = regionKey(sourceRegion) === 'санкт-петербург' ? 'Санкт-Петербург'
       : fields.get('населенный пункт') || fields.get('город') || (isArea ? fields.get('район') : sourceRegion);
-    if (!city) throw new Error('В адресе Advisor не указан населённый пункт.');
     const cleanPart = (value) => value?.replace(/^(?:корп(?:ус)?|к|стр(?:оение)?)\.?\s*(?=\d)/iu, '');
     const block = fields.get('блок')?.match(/^к(?:орп(?:ус)?)?\.?\s*(\d+[\p{L}]?)$/iu)?.[1];
     const building = cleanPart(fields.get('корпус')) || block;
     const structure = cleanPart(fields.get('стр'));
     if (building && structure) throw new Error('Адрес содержит и корпус, и строение. Уточните формат ввода дома в РТ.');
     const record = regionDirectory.get(regionKey(sourceRegion)) ??
-      (!isArea ? regionDirectory.get(regionKey(city)) : undefined);
+      (!isArea && city ? regionDirectory.get(regionKey(city)) : undefined);
+    const regionCity = !isArea && record && regionKey(sourceRegion) !== regionKey(record[0]) &&
+      regionKey(sourceRegion) !== regionKey(record[1]) ? sourceRegion : undefined;
     return {
       region: record?.[0] ?? (isArea ? sourceRegion.replace(/\s+обл\.?$/iu, ' область') : undefined),
       territory: record?.[1],
-      city, street, house: [house, building || structure].filter(Boolean).join(' '),
+      city, regionCity, street, house: [house, building || structure].filter(Boolean).join(' '),
       houseQuery: house,
       apartment: fields.get('квартира'),
     };
@@ -1775,17 +1911,21 @@
     do {
       const value = getValue();
       if (value) return value;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, 50));
     } while (Date.now() < deadline);
     throw new Error(message);
   }
 
-  async function chooseRegion(region, city, territory) {
-    const input = document.querySelector(regionSelector);
+  function nativeRegionSelect() {
     const regionLabel = [...document.querySelectorAll('label')].find(label =>
       normalize(label.textContent).replace(/\s*\*$/u, '') === 'регион');
-    const nativeSelect = regionLabel?.control?.matches('select') ? regionLabel.control
+    return regionLabel?.control?.matches('select') ? regionLabel.control
       : document.querySelector('select[name="regionName"], select[name="regionId"], select[name="region"]');
+  }
+
+  async function chooseRegion(region, city, territory) {
+    const input = document.querySelector(regionSelector);
+    const nativeSelect = nativeRegionSelect();
     if (!region) {
       const current = nativeSelect ? (nativeSelect.value ? nativeSelect.selectedOptions[0]?.textContent.trim() : '') : input?.value.trim();
       if (!current || /^[-–—\s]*не выбран[-–—\s]*$/iu.test(current) ||
@@ -1857,8 +1997,12 @@
     select.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  async function chooseOrganization(reselect = false) {
+  async function chooseOrganization(reselect = false, region) {
     const namePattern = /^ооо\s+онлайн\s+сервисы(?:\s*\/|$)/iu;
+    const branchKey = (name) => regionKey(name).replace(/^республика\s+/u, '')
+      .replace(/\s+(?:область|край|автономный округ)$/u, '');
+    const expectedBranch = branchKey(region ?? document.querySelector(regionSelector)?.value ?? '');
+    const organizationBranch = name => branchKey(name.split('/').slice(1).join('/'));
     const selected = () => [...document.querySelectorAll('#vueOrg input:not([type="hidden"])')]
       .some(input => visible(input) && namePattern.test(input.value.trim()));
     if (!reselect && selected()) return;
@@ -1893,8 +2037,14 @@
 
       const matches = Array.from(currentModal.querySelectorAll('a.classHrefEnabledOrg'))
         .filter((element) => visible(element) && namePattern.test(element.textContent.trim()));
-      if (matches.length && matches.every(element => normalize(element.textContent) === normalize(matches[0].textContent))) {
-        return matches[0];
+      const regional = matches.filter(element => expectedBranch &&
+        organizationBranch(element.textContent) === expectedBranch);
+      const branches = matches.filter(element => organizationBranch(element.textContent));
+      // The parent organization can be selectable alongside its regional branches.
+      const candidates = regional.length ? regional : branches.length ? branches : matches;
+      if (candidates.length && candidates.every(element =>
+        normalize(element.textContent) === normalize(candidates[0].textContent))) {
+        return candidates.find(element => element.closest('.trClassTableSelected')) ?? candidates[0];
       }
     }, 'Не удалось выбрать «ООО Онлайн Сервисы» в открытом дереве РТ.');
     clickControl(item);
@@ -1915,12 +2065,12 @@
     input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: value.at(-1) ?? '' }));
   }
 
-  const localityPrefix = 'г\\.|город|с\\.|село|п\\.|поселок|д\\.|деревня|пгт\\.?';
+  const localityPrefix = 'г\\.|город|с\\.|село|п\\.|поселок|д\\.|деревня|пгт\\.?|с/с\\.?|сельсовет';
   const cityPrefix = new RegExp('^(' + localityPrefix + ')\\s+', 'u');
   const cityKey = value => normalize(value).replace(cityPrefix, '');
   const localityType = value => {
     const prefix = normalize(value).match(cityPrefix)?.[1];
-    return ({ 'г.': 'город', 'с.': 'село', 'п.': 'поселок', 'д.': 'деревня', 'пгт.': 'пгт' })[prefix] ?? prefix;
+    return ({ 'г.': 'город', 'с.': 'село', 'п.': 'поселок', 'д.': 'деревня', 'пгт.': 'пгт', 'с/с': 'сельсовет', 'с/с.': 'сельсовет' })[prefix] ?? prefix;
   };
   function suggestionLabel(item) {
     const lines = (item.innerText ?? '').split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
@@ -1945,6 +2095,7 @@
       return standard.length === 1 ? standard[0] : undefined;
     }
     const type = localityType(value);
+    if (!type) matches = matches.filter(item => localityType(suggestionLabel(item)) !== 'сельсовет');
     if (!type && matches.length === 1) return matches[0];
     const typed = matches.filter(item => localityType(suggestionLabel(item)) === (type || 'город'));
     if (typed.length === 1) return typed[0];
@@ -1952,24 +2103,35 @@
     const exact = typed.filter(item => name(suggestionLabel(item)) === name(value));
     return exact.length === 1 ? exact[0] : undefined;
   }
-  const streetTypePattern = 'ул\\.?|улица|пр-кт\\.?|пр-т\\.?|просп\\.?|проспект|пер\\.?|переулок|ш\\.?|шоссе|пр-д\\.?|проезд|б-р\\.?|бул\\.?|бульвар';
+  const streetTypePattern = 'ул\\.?|улица|пр-кт\\.?|пр-т\\.?|просп\\.?|проспект|пер\\.?|переулок|ш\\.?|шоссе|пр-д\\.?|проезд|б-р\\.?|бул\\.?|бульвар|пл\\.?|площадь|наб\\.?|набережная|туп\\.?|тупик|аллея';
   const streetPrefix = new RegExp('^(' + streetTypePattern + ')\\s+', 'iu');
   const streetSuffix = new RegExp('\\s+(' + streetTypePattern + ')$', 'iu');
-  const streetSearchText = value => value.trim().replace(streetPrefix, '').replace(streetSuffix, '');
+  const streetSearchText = value => {
+    const name = value.trim().replace(streetPrefix, '').replace(streetSuffix, '');
+    return name.replace(/(?:\s+\([^()]+\))+$/u, '').trim() || name;
+  };
   function streetType(value) {
     const text = normalize(value);
     const type = (text.match(streetPrefix)?.[1] ?? text.match(streetSuffix)?.[1])?.replace(/\.$/u, '');
     return ({
       'ул': 'улица', 'пр-кт': 'проспект', 'пр-т': 'проспект', 'просп': 'проспект',
       'пер': 'переулок', 'ш': 'шоссе', 'пр-д': 'проезд', 'б-р': 'бульвар', 'бул': 'бульвар',
+      'пл': 'площадь', 'наб': 'набережная', 'туп': 'тупик',
     })[type] ?? type;
   }
   const streetKey = value => normalize(streetSearchText(value));
   const houseKey = (value) => normalize(value).replace(/^д(?:ом)?\.?\s*/u, '')
-    .replace(/\s+(?:к(?:орп(?:ус)?)?|стр(?:оение)?)\.?\s*(?=\d)/gu, ' ');
+    .replace(/\s+(?:к(?:орп(?:ус)?)?|стр(?:оение)?)\.?\s*(?=\d)/gu, ' ')
+    .replace(/(?<=\d[\p{L}]?)\s*\/\s*(?=\d)/gu, ' ')
+    .replace(/^(\d+)\s+(\p{L})(?=\s|$)/u, '$1$2')
+    .replace(/^(\d+)([abcehkmoptxy])(?=\s|$)/u, (_, number, letter) =>
+      number + 'авсенкмортху'['abcehkmoptxy'.indexOf(letter)]);
 
   function houseSuggestionLabel(item) {
     const label = suggestionLabel(item).trim();
+    const corpus = item.querySelector('.corpus')?.textContent.trim();
+    const building = item.querySelector('.building')?.textContent.trim();
+    if (corpus || building) return [label, corpus, building].filter(Boolean).join(' ');
     const full = (item.innerText ?? item.textContent ?? '').trim();
     const trailing = full.startsWith(label) ? full.slice(label.length).trim() : '';
     const suffix = trailing || item.querySelector('.parent')?.textContent.trim();
@@ -1977,27 +2139,28 @@
       && !houseKey(label).includes(' ') ? label + ' ' + suffix : label;
   }
 
-  function streetSuggestionCity(item) {
+  function streetSuggestionCity(item, includeType = false) {
     const parent = normalize(item.querySelector('.parent')?.textContent ?? '');
     const streetStart = parent.search(new RegExp('\\s+(?:' + streetTypePattern + ')\\s+', 'u'));
     const locality = streetStart < 0 ? parent : parent.slice(0, streetStart);
     const markers = Array.from(locality.matchAll(new RegExp('(?:^|\\s)(?:' + localityPrefix + ')\\s+', 'gu')));
     const marker = markers.at(-1);
-    return marker ? locality.slice(marker.index + marker[0].length).trim() : '';
+    return marker ? locality.slice(marker.index + (includeType ? 0 : marker[0].length)).trim() : '';
   }
 
-  function pressAddressEnter(input) {
+  function pressAddressEnter(input, events = ['keydown', 'keypress', 'keyup']) {
     input.focus();
-    for (const type of ['keydown', 'keypress', 'keyup']) {
+    for (const type of events) {
       const enter = new KeyboardEvent(type, { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter' });
       Object.defineProperties(enter, { keyCode: { value: 13 }, which: { value: 13 } });
       input.dispatchEvent(enter);
     }
   }
 
-  async function chooseAddressField(field, value, key, city, searchText, status) {
+  async function chooseAddressField(field, value, key, city, searchText, status, localitySearch, regionalSearch = false, automaticOnly = false) {
     const selector = '.suggestion-list li';
-    const query = searchText ?? (field === 'street' ? streetSearchText(value) : value);
+    const query = searchText ?? (field === 'street' ? streetSearchText(value)
+      : field === 'city' ? value.trim().replace(cityPrefix, '') : value);
     const strictPetersburg = field === 'city' && cityKey(value) === 'санкт-петербург';
     const requiredType = field === 'street' ? streetType(value) : undefined;
     let activeInput;
@@ -2020,54 +2183,100 @@
           .filter(visible).map(option => [option, option.textContent]));
         if (current.value !== query) writeField(current, query);
         attempts = 0;
-        nextEnterAt = Date.now() + 400;
+        nextEnterAt = Date.now() + 120;
         return;
       }
       const visibleRows = [...current.parentElement.querySelectorAll(selector)].filter(visible);
       const loading = visibleRows.some(element => /^ид[её]т поиск/iu.test(suggestionLabel(element)));
       const visibleOptions = visibleRows.filter(isAddressSuggestion);
       seenLabels = visibleOptions.slice(0, 4).map(suggestionLabel).join(' / ');
+      if (attempts && current.value === query && !loading && !visibleOptions.length &&
+          visibleRows.some(row => old.get(row) !== row.textContent &&
+            /^(?:нет результатов|ничего не найдено|совпадений не найдено)$/iu.test(suggestionLabel(row)))) {
+        throw new Error('РТ не нашёл «' + value + '» в справочнике.');
+      }
       const options = visibleOptions.filter(element => old.get(element) !== element.textContent ||
         (field === 'city' && current.value === query && cityKey(suggestionLabel(element)) === cityKey(value)));
-      if (current.value === query && !loading && !options.length &&
+      if (current.value === query && !loading && !visibleOptions.length &&
           attempts < 5 && Date.now() >= nextEnterAt) {
         attempts++;
-        nextEnterAt = Date.now() + 1500;
-        pressAddressEnter(current);
+        nextEnterAt = Date.now() + 650;
+        const searchEvents = ['keydown', 'keyup', 'keypress'];
+        pressAddressEnter(current, field === 'city' ? undefined : [searchEvents[(attempts - 1) % searchEvents.length]]);
         return;
       }
-      if (field === 'city' && options.length === 1 && !strictPetersburg) return options[0];
-      if (field === 'street' && city && options.length === 1 &&
-          streetKey(suggestionLabel(options[0])) === streetKey(value) &&
-          streetSuggestionCity(options[0]) === cityKey(city)) return options[0];
+      if (field === 'city' && options.length === 1 && !strictPetersburg && !localitySearch &&
+          localityType(suggestionLabel(options[0])) !== 'сельсовет' &&
+          (!localityType(value) || localityType(suggestionLabel(options[0])) === localityType(value))) return options[0];
       const matches = options.filter((element) =>
-        key(field === 'house' ? houseSuggestionLabel(element) : suggestionLabel(element)) === key(value) &&
-        (!requiredType || streetType(suggestionLabel(element)) === requiredType),
+        key(field === 'house' ? houseSuggestionLabel(element) : suggestionLabel(element)) === key(value),
       );
-      if (field === 'city') return chooseLocalityMatch(matches, value);
-      if (!city) return matches.length === 1 && matches[0];
-      const expectedCity = cityKey(city);
+      if (field === 'city') {
+        const preferred = chooseLocalityMatch(matches, value);
+        if (!localitySearch) return preferred;
+        const identity = option => normalize(suggestionLabel(option)) + '|' +
+          normalize(option.querySelector('.parent')?.textContent ?? '');
+        const ordered = matches.sort((a, b) => Number(b === preferred) - Number(a === preferred) ||
+          Number(localityType(suggestionLabel(b)) === localityType(value)) -
+          Number(localityType(suggestionLabel(a)) === localityType(value)) ||
+          Number(localityType(suggestionLabel(a)) === 'сельсовет') -
+          Number(localityType(suggestionLabel(b)) === 'сельсовет'));
+        localitySearch.count = Math.max(localitySearch.count, new Set(ordered.map(identity)).size);
+        const next = ordered.find(option => !localitySearch.tried.has(identity(option)));
+        if (next) localitySearch.tried.add(identity(next));
+        else if (options.length) throw new Error('РТ не нашёл других одноимённых населённых пунктов.');
+        return next;
+      }
+      if (field !== 'street') return matches.length === 1 && matches[0];
+      const expectedCity = city ? cityKey(city) : '';
       const local = matches.filter((element) => {
         const locality = streetSuggestionCity(element);
-        return locality === expectedCity ||
-          (/^тер(?:ритория)?\.?\s/u.test(expectedCity) && locality.endsWith(' ' + expectedCity));
+        return Boolean(expectedCity) && (locality === expectedCity ||
+          (/^тер(?:ритория)?\.?\s/u.test(expectedCity) && locality.endsWith(' ' + expectedCity)));
       });
-      if (local.length) return local.length === 1 && local[0];
-      return matches.length === 1 && !streetSuggestionCity(matches[0]) && matches[0];
+      const candidates = regionalSearch ? matches
+        : local.length ? local : matches.filter(option => !streetSuggestionCity(option));
+      const typed = requiredType ? candidates.filter(option => streetType(suggestionLabel(option)) === requiredType) : [];
+      const ranked = typed.length ? typed : candidates;
+      const inLocality = ranked.filter(option => local.includes(option));
+      const best = inLocality.length ? inLocality : ranked;
+      if (best.length === 1) return best[0];
+      if (regionalSearch && !loading && visibleOptions.length === 1 && options.length === 1) {
+        return options[0];
+      }
+      if (best.length > 1 || (options.length && !loading)) {
+        throw new Error('РТ не смог однозначно подобрать «' + value + '».');
+      }
       }, 'За 20 секунд не удалось выбрать «' + value + '».', 20000);
     } catch (error) {
-      throw new Error(error.message + (seenLabels ? ' Варианты РТ: ' + seenLabels : ' Скрипт не увидел список подсказок.'));
+      const failure = new Error(error.message + (seenLabels ? ' Варианты РТ: ' + seenLabels : ' Скрипт не увидел список подсказок.'));
+      if (!seenLabels && /^РТ не нашёл/u.test(error.message)) {
+        failure.message = error.message;
+      }
+      throw failure;
     }
-    const selectedLabel = field === 'city' ? suggestionLabel(item).trim() : value;
-    item.click();
+    const selectedLabel = field === 'house' ? value : suggestionLabel(item).trim();
+    const clickSuggestion = () => {
+      item.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      item.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      if (!item.classList.contains('active') && field !== 'house') return;
+      item.click();
+    };
+    clickSuggestion();
     const retryAt = Date.now() + 500;
     let retried = false;
     const confirmed = () => {
       const current = addressField(field);
-      if (strictPetersburg && current?.value.trim().replace(cityPrefix, '') !== 'Санкт-Петербург') return false;
+      if (field === 'street' && (!current || streetType(current.value) !== streetType(selectedLabel))) return false;
+      if (field === 'street') {
+        const streetId = current?.parentElement.querySelector('.suggestStreetId')?.value.trim();
+        if (streetId && key(current.value) === key(selectedLabel)) return true;
+      }
+      if (strictPetersburg && selectedLabel.replace(cityPrefix, '') === 'Санкт-Петербург' &&
+          current?.value.trim().replace(cityPrefix, '') !== 'Санкт-Петербург') return false;
       if (strictPetersburg && !current.parentElement.querySelector('.suggestCityId')?.value.trim()) return false;
-      return current && (key(current.value) === key(selectedLabel) ||
-        (field === 'house' && key(current.value) === key(query))) &&
+      if (field === 'city' && current && localityType(selectedLabel) !== localityType(current.value)) return false;
+      return current && key(current.value) === key(selectedLabel) &&
         ![...current.parentElement.querySelectorAll(selector)]
           .some(element => visible(element) && isAddressSuggestion(element));
     };
@@ -2077,20 +2286,21 @@
       if (!retried && Date.now() >= retryAt && item.isConnected && visible(item) &&
           current?.value === query && current.parentElement.contains(item)) {
         retried = true;
-        if (!strictPetersburg && item.classList.contains('active')) pressAddressEnter(current);
-        else (item.querySelector('.text') ?? item).click();
+        if (field !== 'house' && item.classList.contains('active')) pressAddressEnter(current);
+        else clickSuggestion();
         return;
       }
         return confirmed();
       }, 'РТ не подтвердил выбор «' + value + '» из справочника.', status ? 2500 : 20000);
     } catch (error) {
-      if (!status) throw error;
+      if (!status || automaticOnly) throw error;
       status.textContent = 'Выберите «' + selectedLabel + '» в списке РТ. Затем заполнение продолжится.';
       await waitFor(() => {
         const current = addressField(field);
-        return confirmed() && current?.parentElement.querySelector('.suggestCityId')?.value.trim();
+        return confirmed() && (field !== 'city' ||
+          current?.parentElement.querySelector('.suggestCityId')?.value.trim());
       }, 'РТ не подтвердил выбор «' + value + '» из справочника.', 60000);
-      status.textContent = 'Населённый пункт выбран. Заполняю улицу и дом…';
+      status.textContent = 'Подсказка выбрана. Продолжаю заполнение адреса…';
     }
     return selectedLabel;
   }
@@ -2103,6 +2313,24 @@
     for (let section = house.parentElement; section && section !== document.body; section = section.parentElement) {
       if (section.contains(check) && /адрес выбран из справочника/iu.test(section.innerText)) return check;
     }
+  }
+
+  async function setNewAccountForNorthwest() {
+    const nativeSelect = nativeRegionSelect();
+    const label = visible(nativeSelect) ? nativeSelect.selectedOptions[0]?.textContent
+      : document.querySelector(regionSelector)?.value;
+    const region = regionKey(label ?? '');
+    const canonicalRegion = regionDirectory.get(region)?.[0];
+    if (!northwestRegions.has(region) && !northwestRegions.has(regionKey(canonicalRegion ?? ''))) return;
+
+    const findCheckbox = () => document.querySelector('input[type="checkbox"][data-field="new-pers-account"]');
+    const checkbox = await waitFor(() => {
+      const input = findCheckbox();
+      return visible(input?.closest('label')) && !input.matches(':disabled') ? input : undefined;
+    }, 'В РТ недоступна галочка «Новый лицевой счёт». Проверьте её перед запуском ТхВ.');
+    if (!checkbox.checked) checkbox.click();
+    await waitFor(() => findCheckbox()?.checked,
+      'РТ не установил галочку «Новый лицевой счёт». Отметьте её перед запуском ТхВ.');
   }
 
   function mount() {
@@ -2140,15 +2368,50 @@
           return;
         }
         const address = parseAddress(copied);
-        status.textContent = 'Выбираю регион для «' + address.city + '»…';
+        status.textContent = 'Выбираю регион для «' + (address.city || address.region) + '»…';
         const regionChanged = await chooseRegion(address.region, address.city, address.territory);
         chooseSalesChannel();
         status.textContent = 'Выбираю организацию «ООО Онлайн Сервисы»…';
-        await chooseOrganization(regionChanged);
+        await chooseOrganization(regionChanged, address.region);
         status.textContent = 'Заполняю адрес…';
-        const selectedCity = await chooseAddressField('city', address.city, cityKey, undefined, undefined, status);
-        await chooseAddressField('street', address.street, streetKey, selectedCity);
-        await chooseAddressField('house', address.house, houseKey, undefined, address.houseQuery);
+        const localitySearch = { count: 0, tried: new Set() };
+        let usedRegionalSearch = false;
+        try {
+          if (!address.city) throw new Error('В адресе Advisor не указан населённый пункт.');
+          while (true) {
+            const cityField = addressField('city');
+            if (cityField && localitySearch.tried.size) writeField(cityField, '');
+            const triedBefore = localitySearch.tried.size;
+            try {
+              const selectedCity = await chooseAddressField('city', address.city, cityKey, undefined,
+                undefined, status, localitySearch, false, true);
+              await chooseAddressField('street', address.street, streetKey, selectedCity, undefined,
+                status, undefined, false, true);
+              await chooseAddressField('house', address.house, houseKey, undefined, address.houseQuery,
+                status, undefined, false, true);
+              break;
+            } catch (error) {
+              if (localitySearch.tried.size === triedBefore || localitySearch.tried.size >= localitySearch.count) throw error;
+              status.textContent = 'Проверяю следующий одноимённый населённый пункт…';
+            }
+          }
+        } catch (error) {
+          const cityField = addressField('city');
+          if (!cityField || cityField.matches(':disabled')) throw error;
+          status.textContent = 'Ищу улицу по региону без предварительного выбора населённого пункта…';
+          writeField(cityField, '');
+          const streetField = addressField('street');
+          if (streetField && !streetField.matches(':disabled')) writeField(streetField, '');
+          try {
+            await chooseAddressField('street', address.street, streetKey, address.regionCity || address.city, undefined,
+              status, undefined, true, true);
+            await chooseAddressField('house', address.house, houseKey, undefined, address.houseQuery,
+              status, undefined, false, true);
+          } catch (searchError) {
+            throw new Error(searchError.message + ' Выберите нужный вариант из подсказок РТ вручную.');
+          }
+          usedRegionalSearch = true;
+        }
         const flat = addressField('flat');
         if (address.apartment && (!flat || flat.disabled)) throw new Error('РТ не открыл поле квартиры. Проверьте выбранный дом.');
         if (address.apartment) {
@@ -2158,10 +2421,14 @@
         }
         await chooseOrganization();
         status.textContent = 'Жду подтверждения «Адрес выбран из справочника»…';
-        const check = await waitFor(confirmedAddressCheck,
+        await waitFor(confirmedAddressCheck,
           'РТ не показал «Адрес выбран из справочника» или кнопка «Проверить» недоступна.');
+        await setNewAccountForNorthwest();
+        const check = await waitFor(confirmedAddressCheck, 'Кнопка «Проверить» недоступна.');
         check.click();
-        status.textContent = 'Проверка ТхВ запущена.';
+        status.textContent = usedRegionalSearch
+          ? 'Адрес выбран через поиск улицы по региону. Проверка ТхВ запущена.'
+          : 'Проверка ТхВ запущена.';
       } catch (error) {
         status.textContent = error.message;
       } finally {
