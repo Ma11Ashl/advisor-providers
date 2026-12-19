@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.85
+// @version      1.0.101
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -23,6 +23,19 @@
 
 (() => {
   'use strict';
+
+  function cleanRtTariffTitle(title) {
+    const clean = title.trim()
+      .replace(/\s*[_;,]?\s+(?:мрф|макрорегион|филиал)(?=\s|:).*$/iu, '')
+      .replace(/[_;]+.*$/u, '')
+      .replace(/\s+с\s+\d{1,2}[./]\d{1,2}[./](?:\d{4}|\d{2}).*$/iu, '')
+      .replace(/\s*\([^()]*\)\s*$/u, '')
+      .trim();
+    const [line, ...suffixes] = clean.split(/\.\s+/u);
+    const variantPattern = /^(семейный|тест[\s‐‑–—-]*драйв(?:\s+\d+\.\d+)?|хит сезона(?:\s+[xх]*[smlсмл](?![\p{L}\d]))?)(?=$|[^\p{L}\d])/iu;
+    const variant = suffixes.map(suffix => suffix.match(variantPattern)?.[0]).find(Boolean);
+    return [line, variant?.replace(/тест[\s‐‑–—-]*драйв/iu, 'Тест-драйв')].filter(Boolean).join('. ');
+  }
 
   function parseAddressFields(text) {
     const fields = new Map();
@@ -397,11 +410,13 @@
     } catch {
       return;
     }
-    if (data?.source === 'rt-advisor' && typeof data.number === 'string' && /^\d+$/u.test(data.number)) {
-      const { name, phone } = data.details ?? {};
-      return { provider: 'Ростелеком', number: data.number, details: {
-        name: typeof name === 'string' ? name : '',
-        phone: typeof phone === 'string' ? normalizePhone(phone) : '',
+    if (data?.source === 'rt-advisor' && typeof data.number === 'string' &&
+        (/^\d+$/u.test(data.number) || (!data.number && typeof data.tariff?.name === 'string' && data.tariff.name.trim()))) {
+      const details = data.details ?? {};
+      return { provider: 'Ростелеком', number: data.number, tariff: data.tariff, switches: data.switches, details: {
+        ...details,
+        name: typeof details.name === 'string' ? details.name : '',
+        phone: typeof details.phone === 'string' ? normalizePhone(details.phone) : '',
       } };
     }
     if (data?.source !== 'mts-advisor') return;
@@ -467,7 +482,7 @@
     field.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  async function fillAdvisorDetails(details, path) {
+  async function fillAdvisorDetails(details, path, { rtSwitches } = {}) {
     for (const [label, value] of [
       ['ФИО', details.name], ['Телефон', details.mainPhone], ['Телефон 2', details.phone],
       ['Ближайшая дата подключения', details.earliest], ['Фактическая дата подключения', details.selected],
@@ -484,6 +499,15 @@
       ['Wi-Fi-роутер', details.router], ['ТВ-приставка', details.tvBox],
       ['МНП', details.mnp], ['Видеонаблюдение', details.cameras],
     ]) {
+      const isTvBox = label === 'ТВ-приставка';
+      if (isTvBox && rtSwitches?.tv === false) continue;
+      const optionalRefusal = isTvBox && rtSwitches && /^отказ$/iu.test(String(value).trim());
+      if (optionalRefusal) {
+        const field = advisorField(label);
+        if (!field || field.disabled || field.getAttribute('aria-disabled') === 'true') continue;
+        await chooseAdvisorOption(label, String(value), path, { timeout: 1000 });
+        continue;
+      }
       if (value === null) {
         missing.push(label);
         continue;
@@ -504,22 +528,77 @@
       label?.closest('.MuiFormControl-root')?.querySelector('[role="combobox"], input, textarea');
   }
 
-  async function chooseAdvisorOption(label, expected, path, { chooseAlternative = false, waitForReload = false } = {}) {
+  function rtTariffKey(name) {
+    return name.toLocaleLowerCase('ru').replace(/ё/gu, 'е')
+      .replace(/(?<![\p{L}\d])[xх]+[lsлс](?![\p{L}\d])/giu, size =>
+        size.replace(/х/gu, 'x').replace(/л/gu, 'l').replace(/с/gu, 's'))
+      .replace(/\s*\+\s*/gu, '+ ').replace(/[.‐‑–—-]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+  }
+
+  function rtTariffRate(text) {
+    const match = text.match(/(\d+(?:[.,]\d+)?)\s*(мбит|гбит)\s*\/?\s*с/iu);
+    return match && Number(match[1].replace(',', '.')) * (/гбит/iu.test(match[2]) ? 1000 : 1);
+  }
+
+  function rtAdvisorPrice(text) {
+    const value = text.match(/Цена\s*:\s*([\d\s]+(?:[.,]\d{1,2})?)/iu)?.[1];
+    return value ? Number(value.replace(/\s/gu, '').replace(',', '.')) : undefined;
+  }
+
+  function chooseRtTariff(options, expected, speed, monthlyPrice) {
+    const rate = rtTariffRate(speed);
+    const name = option => option.textContent.split(/\s*\[/u)[0];
+    const nameKey = title => rtTariffKey(rate ? title.replace(/(?<![\d.])\b\d{2,5}\b(?![\d.])/gu,
+      value => Number(value) === rate ? '' : value) : title);
+    const key = option => nameKey(name(option));
+    const title = cleanRtTariffTitle(expected);
+    const wanted = nameKey(title);
+    const exact = options.filter(option => key(option) === wanted);
+    const familyTitle = title.split(/\.\s+/u)[0];
+    const family = familyTitle !== title ? nameKey(familyTitle) : '';
+    const prefix = options.filter(option => {
+      const candidate = key(option);
+      return candidate && candidate !== family && wanted.startsWith(candidate + ' ') &&
+        candidate.includes('тест драйв') === wanted.includes('тест драйв');
+    });
+    const longest = Math.max(0, ...prefix.map(option => key(option).length));
+    const named = exact.length ? exact : prefix.filter(option => key(option).length === longest);
+    const candidates = named.length || !family || !rate || /тест драйв/u.test(wanted)
+      ? named : options.filter(option => key(option) === family);
+    const bySpeed = rate ? candidates.filter(option => rtTariffRate(option.textContent) === rate) : candidates;
+    const bestPrice = Number.isFinite(monthlyPrice)
+      ? bySpeed.find(option => rtAdvisorPrice(option.textContent) === monthlyPrice)
+      : undefined;
+    return bestPrice ?? bySpeed[0] ?? candidates[0];
+  }
+
+  async function chooseAdvisorOption(label, expected, path, {
+    chooseAlternative = false, waitForReload = false, speed = '', rtTariff = false, monthlyPrice, timeout,
+  } = {}) {
     const normalize = value => value.trim().toLocaleLowerCase('ru')
       .replace(/ё/gu, 'е').replace(/\s+/gu, ' ').split(' [')[0];
     const wanted = normalize(expected);
+    const rate = value => value.match(/(?:скорость\s*:\s*)?(\d+)\s*(мбит|гбит)\s*\/\s*с/iu)?.slice(1).join(' ').toLowerCase();
+    const expectedRate = rate(speed);
     const started = Date.now();
     let openAgainAt = 0;
     let clicked;
     let alternative;
-    const deadline = started + (waitForReload ? 9000 : 6000);
+    let typedIn;
+    let lastRtOptions = [];
+    const deadline = started + (timeout ?? (waitForReload ? 9000 : 6000));
     while (Date.now() < deadline && location.pathname === path) {
       const current = advisorField(label);
       if (!current || current.disabled || current.getAttribute('aria-disabled') === 'true') {
         await new Promise(resolve => setTimeout(resolve, 50));
         continue;
       }
-      const selected = normalize(current.selectedOptions?.[0]?.textContent ?? current.value ?? current.textContent);
+      const selectedText = current.selectedOptions?.[0]?.textContent ?? current.value ?? current.textContent;
+      const selected = normalize(selectedText);
+      const autocomplete = current.closest('.MuiAutocomplete-root');
+      // MUI keeps the popup open for "No options" without exposing a listbox.
+      const expanded = current.getAttribute('aria-expanded') === 'true' ||
+        autocomplete?.classList.contains('Mui-expanded');
       if (chooseAlternative && current instanceof HTMLSelectElement) {
         const option = Array.from(current.options).find(item =>
           item.value && !item.disabled && normalize(item.textContent) !== wanted && item.value !== current.value);
@@ -528,16 +607,15 @@
         current.dispatchEvent(new Event('change', { bubbles: true }));
         return true;
       }
-      if (chooseAlternative ? alternative && selected === alternative : selected === wanted) return true;
-      const autocomplete = current.closest('.MuiAutocomplete-root');
-      // MUI keeps the popup open for "No options" without exposing a listbox.
-      const expanded = current.getAttribute('aria-expanded') === 'true' ||
-        autocomplete?.classList.contains('Mui-expanded');
+      if (chooseAlternative ? alternative && selected === alternative
+        : rtTariff && clicked ? !expanded && rtTariffKey(selected) === rtTariffKey(normalize(clicked.textContent))
+          : selected === wanted && (!expectedRate || clicked || rate(selectedText) === expectedRate) &&
+            (!rtTariff || typedIn !== current && (!Number.isFinite(monthlyPrice) || rtAdvisorPrice(selectedText) === monthlyPrice))) return true;
       const listId = current.getAttribute('aria-controls') || current.getAttribute('aria-owns') ||
         autocomplete?.getAttribute('aria-owns') ||
         (expanded && current.id ? current.id + '-listbox' : '');
       const list = listId ? document.getElementById(listId) : null;
-      if (!waitForReload && (label === 'Тариф' || label === 'Тип тарифа') &&
+      if (!rtTariff && !waitForReload && (label === 'Тариф' || label === 'Тип тарифа') &&
           expanded && !list && Date.now() - started >= 450 &&
           Array.from(document.querySelectorAll('.MuiAutocomplete-noOptions'))
             .some(message => message.getClientRects().length)) {
@@ -561,24 +639,46 @@
           current.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
         }
       }
-      const matches = Array.from(list?.querySelectorAll('[role="option"]') ?? []).filter((option) => {
-        if (option.getAttribute('aria-disabled') === 'true') return false;
+      const options = Array.from(list?.querySelectorAll('[role="option"]') ?? [])
+        .filter(option => option.getAttribute('aria-disabled') !== 'true');
+      if (rtTariff && options.length) lastRtOptions = options.map(option => option.textContent.trim());
+      const matches = options.filter((option) => {
         const name = normalize(option.textContent);
         return chooseAlternative ? name && name !== wanted && name !== selected && !/^(?:[-–—]+|не выбран|выберите)/u.test(name)
           : name === wanted;
       });
-      const option = chooseAlternative || label === 'Тариф' || matches.length === 1 ? matches[0] : undefined;
+      const bySpeed = expectedRate ? matches.find(option => rate(option.textContent) === expectedRate) : undefined;
+      const option = rtTariff ? chooseRtTariff(options, expected, speed, monthlyPrice) : bySpeed ?? (chooseAlternative || matches.length === 1 &&
+        (!expectedRate || !rate(matches[0].textContent)) || label === 'Тариф' && !expectedRate ? matches[0] : undefined);
       if (option && option !== clicked) {
         clicked = option;
         if (chooseAlternative) alternative = normalize(option.textContent);
         option.click();
+      } else if (rtTariff && !option && !clicked && expanded && current instanceof HTMLInputElement &&
+          typedIn !== current && Date.now() - started >= 350) {
+        typedIn = current;
+        const search = cleanRtTariffTitle(expected);
+        if (current.value !== search) {
+          const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          current.focus();
+          setValue.call(current, search);
+          current.dispatchEvent(new Event('input', { bubbles: true }));
+        }
       }
       await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (rtTariff && location.pathname === path) {
+      const terms = rtTariffKey(expected).split(' ').slice(0, 2).join(' ');
+      const related = lastRtOptions.filter(label => rtTariffKey(label).includes(terms));
+      console.warn('[Advisor] Не выбран тариф РТ', {
+        name: expected, speed, monthlyPrice, options: (related.length ? related : lastRtOptions).slice(0, 15),
+        clicked: clicked?.textContent.trim(),
+      });
     }
     return false;
   }
 
-  async function chooseAdvisorTariff(provider, type, tariff, path) {
+  async function chooseAdvisorTariff(provider, type, tariff, path, speed, monthlyPrice) {
     const providerLabel = 'Подключаемый провайдер';
     let providerSelected = await chooseAdvisorOption(providerLabel, provider, path);
     let typeSelected = false;
@@ -586,7 +686,8 @@
     for (let attempt = 0; providerSelected && location.pathname === path; attempt++) {
       const searchOptions = { waitForReload: attempt > 0 };
       typeSelected = !type || await chooseAdvisorOption('Тип тарифа', type, path, searchOptions);
-      tariffSelected = !tariff || (typeSelected && await chooseAdvisorOption('Тариф', tariff, path, searchOptions));
+      tariffSelected = !tariff || (typeSelected &&
+        await chooseAdvisorOption('Тариф', tariff, path, { ...searchOptions, speed, monthlyPrice, rtTariff: provider === 'Ростелеком' }));
       if ((typeSelected && tariffSelected) || !tariff || attempt === 2 || location.pathname !== path) break;
 
       for (const label of ['Тариф', 'Тип тарифа']) {
@@ -694,10 +795,26 @@
           }
 
           if (payload.provider === 'Ростелеком') {
-            const selected = await chooseAdvisorOption('Подключаемый провайдер', 'Ростелеком', path);
+            const commentPrice = payload.details.comment?.match(/^Стоимость:.*без акции\s+([\d\s]+(?:[.,]\d{1,2})?)\s*₽\/мес/mu)?.[1];
+            const monthlyPrice = payload.tariff?.monthlyPrice ??
+              (commentPrice ? Number(commentPrice.replace(/\s/gu, '').replace(',', '.')) : undefined);
+            const providerSelected = await chooseAdvisorOption('Подключаемый провайдер', 'Ростелеком', path);
             if (location.pathname !== path) return;
-            await fillAdvisorDetails(payload.details, path);
-            if (!selected && location.pathname === path) window.alert('Выберите вручную провайдера «Ростелеком».');
+            if (payload.switches) applyAdvisorSwitches(payload.switches);
+            appendAdvisorComment(payload.details.comment, number, path, 'Ростелеком');
+            await fillAdvisorDetails(payload.details, path, { rtSwitches: payload.switches ?? {} });
+            const tariffSelected = !payload.tariff?.name || (providerSelected &&
+              (await chooseAdvisorTariff('Ростелеком', '', payload.tariff.name, path,
+                payload.tariff.speed, monthlyPrice)).tariffSelected);
+            if (location.pathname === path) {
+              if (!providerSelected) window.alert('Выберите вручную провайдера «Ростелеком».');
+              else if (!tariffSelected) {
+                const criteria = [payload.tariff.speed, Number.isFinite(monthlyPrice) ? monthlyPrice + ' ₽/мес без акции' : '']
+                  .filter(Boolean).join(', ');
+                window.alert('Не найдено подтверждённое совпадение тарифа «' + payload.tariff.name + '»' +
+                  (criteria ? ' (' + criteria + ')' : '') + '. Выберите вариант вручную.');
+              }
+            }
             return;
           }
 
@@ -2446,21 +2563,342 @@
     return control?.control.value.trim() || '';
   }
 
+  function rtPromoDuration(sources) {
+    const periods = new Set();
+    for (const source of sources) {
+      const normalized = normalize(source);
+      if (/перв(?:ый|ого) месяц/u.test(normalized)) periods.add('первый месяц');
+      const match = normalized.match(/(?:первые\s+|(?:акци[яию]|скидк[аиу]|бесплатно|период акции|льготный период)\s*[:—-]?\s*(?:(?:на|действует|в течение)\s+)*)(\d+)\s*(месяц(?:а|ев)?|мес\.?|день|дня|дней|дн\.?)(?!\p{L})/u);
+      if (!match || Number(match[1]) < 1) continue;
+      const count = Number(match[1]);
+      if (match[2].startsWith('мес')) {
+        const ending = count % 100 >= 11 && count % 100 <= 14 ? 'месяцев'
+          : count % 10 === 1 ? 'месяц' : count % 10 >= 2 && count % 10 <= 4 ? 'месяца' : 'месяцев';
+        periods.add(count === 1 ? 'первый месяц' : 'первые ' + count + ' ' + ending);
+      } else {
+        const ending = count % 100 >= 11 && count % 100 <= 14 ? 'дней'
+          : count % 10 === 1 ? 'день' : count % 10 >= 2 && count % 10 <= 4 ? 'дня' : 'дней';
+        periods.add(count === 1 ? 'первый день' : 'первые ' + count + ' ' + ending);
+      }
+    }
+    return periods.size === 1 ? [...periods][0] : '';
+  }
+
+  function earliestRtCalendarDate(calendar) {
+    const activePeriod = calendar.querySelector('#header input.btn-type-4');
+    const [start, end] = activePeriod?.value.match(/\d{4}-\d{2}-\d{2}/gu) ?? [];
+    const table = calendar.querySelector('table');
+    if (!start || !end || !table) return '';
+
+    // Match the day/month headers to dates in the active range, including across New Year.
+    const datesByDay = new Map();
+    const first = Date.parse(start);
+    const last = Date.parse(end);
+    for (let day = first; day <= last && day < first + 14 * 86400000; day += 86400000) {
+      const date = new Date(day).toISOString().slice(0, 10);
+      datesByDay.set(date.slice(8) + '.' + date.slice(5, 7), date);
+    }
+    const columns = [...table.querySelectorAll('thead th')].map(cell => {
+      const day = cell.textContent.match(/(\d{1,2})\.(\d{1,2})\s*$/u);
+      return day ? datesByDay.get(day[1].padStart(2, '0') + '.' + day[2].padStart(2, '0')) : undefined;
+    });
+    let earliest = '';
+    for (const row of table.querySelectorAll('tbody tr')) {
+      let column = 0;
+      for (const cell of row.cells) {
+        if (/\b\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}\b/u.test(cell.textContent) &&
+            !cell.matches('.disabled, [aria-disabled="true"]') &&
+            !cell.querySelector(':disabled, [aria-disabled="true"]')) {
+          const date = columns[column];
+          if (date && (!earliest || date < earliest)) earliest = date;
+        }
+        column += cell.colSpan;
+      }
+    }
+    return earliest;
+  }
+
+  const rtScheduleAddress = () => ['city', 'street', 'house', 'flat'].map(field => addressField(field)?.value ?? '').join('|');
+  let rtCalendarDates;
+
+  function captureRtCalendar() {
+    const calendar = document.querySelector('.timeslotsModal #vueTimeTable');
+    if (!visible(calendar)) return;
+    const earliest = earliestRtCalendarDate(calendar);
+    if (!earliest) return;
+    const address = rtScheduleAddress();
+    if (rtCalendarDates?.address !== address || earliest < rtCalendarDates.earliest) {
+      rtCalendarDates = { address, earliest };
+    }
+  }
+
+  function readRtOrder(offer) {
+    const name = ['Фамилия', 'Имя', 'Отчество'].map(readContact).filter(Boolean).join(' ');
+    const phone = normalizePhone(readContact('Доп. телефон'));
+    const date = selector => {
+      const value = document.querySelector(selector)?.value.trim().replace(/^(\d{2})\.(\d{2})\.(\d{4})$/u, '$3-$2-$1');
+      return /^\d{4}-\d{2}-\d{2}$/u.test(value ?? '') ? value : '';
+    };
+    const selected = date('[name="agree-date"]');
+    const wish = date('[data-field="wish-date"]');
+    const times = ['#agreeConnectionTimeBegin', '#agreeConnectionTimeEnd'].map(selector =>
+      document.querySelector(selector)?.selectedOptions[0]?.dataset.time?.slice(0, 5));
+    const configurator = offer ?? document.querySelector('[data-testid="configurator"]');
+    const cart = document.querySelector('[data-testid="cart"]');
+    const text = (root, id) => root?.querySelector('[data-testid="' + id + '"]')?.textContent.trim() || '';
+    const rawTitle = offer ? text(offer, 'offer-name')
+      : text(configurator, 'configurator-offer-title') || text(cart, 'cart-item-name');
+    const title = cleanRtTariffTitle(rawTitle);
+    const earliest = rtCalendarDates?.address === rtScheduleAddress() ? rtCalendarDates.earliest : '';
+    const details = { name, phone, earliest, selected };
+    if (!title || normalize(title) === 'просмотр корзины') return { details };
+
+    const optionRows = (root) => [...(root?.querySelectorAll('[data-testid="option"]') ?? [])]
+      .filter(row => row.querySelector('[data-testid="option-toggle-enable"] input:checked, .wc-toggle__label_checked'));
+    const properties = (root, ids) => [...new Set(optionRows(root)
+      .flatMap(row => ids.map(id => text(row, id)).filter(Boolean)))];
+    const summaries = [...(configurator?.querySelectorAll('[data-testid="product-blocks-info"]') ?? [])]
+      .map(element => element.textContent.trim());
+    const internet = summaries.find(value => /\d+\s*(?:мбит|гбит)\/с/iu.test(value));
+    const speed = internet?.match(/\d+\s*(?:мбит|гбит)\/с/iu)?.[0] ||
+      properties(configurator, ['option-Скорость']).find(value => /мбит|гбит/iu.test(value));
+    const sim = properties(configurator, ['option-Объем пакета минут', 'option-Количество SMS', 'option-Объем трафика']);
+    const channelCount = properties(configurator, ['option-Количество каналов'])[0];
+    const technology = internet?.match(/\b(?:x?PON|FTT[bхx]|x?DSL)\b/iu)?.[0] ||
+      properties(configurator, ['option-Технология']).find(value => /PON|FTT[bхx]|DSL/iu.test(value));
+    const family = normalize(title);
+    const television = /^(?:технологии выгоды|игровой пакет 2\.0|комбо игровой|технологии развлечения)/u.test(family);
+    const mobile = /^(?:технологии выгоды|игровой пакет 2\.0|комбо игровой.*4\s*в\s*1|технологии развлечения 2\.0|технологии общения|технологии доступа 2\.0)/u.test(family);
+    const cartOffer = [...(cart?.querySelectorAll('[data-testid^="cart-item--"]') ?? [])]
+      .find(item => normalize(text(item, 'cart-item-name')) === normalize(rawTitle));
+    const cartItems = [...(cartOffer?.querySelectorAll('[data-testid^="cart-item-option--"]') ?? [])];
+    const amount = value => {
+      const normalized = value.trim().replace(/\s*₽.*$/u, '').replace(/\s/gu, '').replace(',', '.');
+      return /^\d+(?:\.\d+)?$/u.test(normalized) ? Number(normalized) : undefined;
+    };
+    const rub = value => value === undefined ? '' : value.toLocaleString('ru-RU') + ' ₽';
+    const equipment = pattern => {
+      const item = cartItems.find(row => pattern.test(text(row, 'cart-item-option-name')));
+      const headings = [...(configurator?.querySelectorAll('button[data-testid^="group-options--"]') ?? [])]
+        .filter(heading => pattern.test(heading.textContent.trim()));
+      const groups = headings.map(heading => heading.closest('.wc-base-group-row--wrapper'));
+      const activeGroup = groups.find(group => group?.querySelector(
+        ':scope > [data-testid="group-options-self"] [data-testid="group-toggle-enable"] input:checked, ' +
+        ':scope > [data-testid="group-options-self"] [data-testid="group-toggle-enable"] .wc-toggle__label_checked'));
+      if (!item && !activeGroup) return { mode: 'Отказ', payment: 0 };
+      const [ownership] = properties(activeGroup, ['option-Вид владения']);
+      const [model] = properties(activeGroup, ['option-Конфигурация']);
+      const optionPrice = (id) => {
+        const groupPrice = activeGroup?.querySelector(':scope > [data-testid="group-options-self"] [data-testid="group-price"]');
+        const itemPrice = groupPrice?.querySelector('[data-testid="' + id + '"]');
+        return text(itemPrice, 'price-item-value') || properties(activeGroup, [id])[0];
+      };
+      const purchase = amount(text(item, 'cart-item-option-price-one-time') || optionPrice('price-item-oneTime') || '');
+      const monthly = amount(text(item, 'cart-item-option-price-recurring') || optionPrice('price-item-recurringMonth') || '');
+      const mode = /рассроч/iu.test(ownership) ? 'рассрочка' : /аренд/iu.test(ownership) ? 'аренда'
+        : /продаж|покупк|выкуп/iu.test(ownership) || purchase > 0 ? 'покупка' : '';
+      const payment = mode === 'покупка' ? purchase : monthly;
+      const label = model || text(item, 'cart-item-option-name') || headings[0]?.textContent.trim();
+      return { mode, payment, summary: [label, ownership || mode,
+        rub(payment) && (mode === 'покупка' ? rub(payment) : rub(payment) + '/мес')].filter(Boolean).join(', ') };
+    };
+    const router = equipment(/^(?:роутер|оптический модем|маршрутизатор)/iu);
+    const box = equipment(/^(?:универсальная\s+)?тв[-–—\s]+приставка(?:\s|$)/iu);
+    details.router = router.mode;
+    details.tvBox = box.mode;
+    const mnpPattern = /\bMNP\b|МНП|перенос номера/iu;
+    const mnp = cartOffer
+      ? cartItems.filter(item => mnpPattern.test(text(item, 'cart-item-option-name'))).length
+      : optionRows(offer).filter(row => mnpPattern.test(text(row, 'option-Вид номера MVNO'))).length;
+    if (cartOffer || offer?.querySelector('[data-testid="option-Вид номера MVNO"]')) details.mnp = mnp;
+    const products = [...(configurator?.querySelectorAll('[data-testid="product"]') ?? [])];
+    const internetProduct = products.find(product => /интернет/iu.test(text(product, 'product-name')));
+    const bundleProduct = products.find(product => /^конвергент$/iu.test(text(product, 'product-name'))) ?? internetProduct;
+    const productPrice = bundleProduct?.querySelector('[data-testid="product-price-recurring-month"]');
+    const recurringField = cartOffer?.querySelector('[data-testid="cart-item-price-recurring"]');
+    const oldPrice = recurringField?.querySelector('del, s, [data-testid="price-item-value-old"], [data-testid="product-price-old-value"]');
+    const currentPrice = recurringField?.cloneNode(true);
+    if (oldPrice) currentPrice.querySelector('del, s, [data-testid="price-item-value-old"], [data-testid="product-price-old-value"]').remove();
+    const productOldPrice = text(productPrice, 'product-price-old-value');
+    const recurring = amount(text(productPrice, 'product-price-value') || currentPrice?.textContent.trim() || '');
+    const standardPrice = productOldPrice || oldPrice ? amount(productOldPrice || oldPrice.textContent.trim()) : recurring;
+    const promoSources = [productPrice, recurringField,
+      configurator?.querySelector('[data-testid="offer-tag"], [data-testid="configurator-offer-tag"]')];
+    const promoDuration = rtPromoDuration(promoSources.filter(Boolean).flatMap(element => [
+      element.textContent || '',
+      ...[element, ...element.querySelectorAll('[title], [aria-label]')].flatMap(label =>
+        [label.getAttribute('title'), label.getAttribute('aria-label')].filter(Boolean)),
+    ]));
+    const tariffPrice = promoDuration && recurring !== undefined && standardPrice > recurring
+      ? promoDuration + ' ' + rub(recurring) + (promoDuration === 'первый месяц' ? '' : '/мес') +
+        ', дальше ' + rub(standardPrice) + '/мес'
+      : productOldPrice || oldPrice ? [rub(recurring) && 'по акции ' + rub(recurring) + '/мес',
+      rub(standardPrice) && 'без акции ' + rub(standardPrice) + '/мес'].filter(Boolean).join(', ')
+      : rub(recurring) && rub(recurring) + '/мес';
+    const connection = amount(text(cartOffer, 'cart-item-price-one-time'));
+    const testDrive = /тест[-\s]драйв/u.test(family);
+    const equipmentCosts = [router, box].map(item => testDrive && item.mode === 'аренда' ? 0 : item.payment);
+    const costs = [...(testDrive ? [] : [standardPrice, connection]), ...equipmentCosts,
+      details.mnp === undefined ? undefined : mnp * 100];
+    const starting = costs.every(value => value !== undefined)
+      ? rub(costs.reduce((sum, value) => sum + value, 0)) : 'Проверьте стоимость тарифа, подключения и оборудования';
+    const slot = selected && times.every(Boolean) ? times.join('–') : '';
+    details.comment = [
+      'ООО Онлайн Сервисы',
+      'Название тарифа: ' + [title, speed].filter(Boolean).join(' '),
+      ['Стоимость', tariffPrice],
+      ['Пакет каналов', television ? (channelCount || '…') + ' ТВ-каналов и Wink' : ''],
+      ['Сим-карта', summaries.find(value => /MVNO|\d+\s+минут/iu.test(value)) || sim.join(', ')],
+      ['Оборудование', [router.summary, box.summary].filter(Boolean).join(' / ') || 'Отказ'],
+      ['Стоимость подключения', rub(connection)],
+      [testDrive ? 'Платёж в день подключения' : 'Стартовый платёж', starting],
+      ['Желаемая дата подключения', wish],
+      ['Согласованная дата подключения', [selected, slot].filter(Boolean).join(' ')],
+      ['Абонент МТС', ''],
+      ['Подключение PON/FTTb', technology],
+      ['Доп. контактный телефон клиента', phone],
+    ].map(line => Array.isArray(line) ? line[0] + ':' + (line[1] ? ' ' + line[1] : '') : line).join('\n');
+    return { details, tariff: { name: title, speed, monthlyPrice: standardPrice }, switches: { tv: television, mobile } };
+  }
+
+  const rtOffers = () => [...document.querySelectorAll('[data-testid="configurator"] [data-testid="offer"]')]
+    .filter(offer => offer.querySelector('[data-testid="offer-name"]'));
+  const readRtOrders = () => {
+    const offers = rtOffers();
+    return offers.length ? offers.map(offer => readRtOrder(offer)) : [readRtOrder()];
+  };
+  const rtCommentField = () => document.querySelector('textarea#additionalInfo[data-field="additional-info"]');
+  let savedRtOrders;
+  let selectedRtTariff;
+  let lastGeneratedRtComment = '';
+
+  function chooseRtOrder(orders) {
+    if (orders.length === 1) return orders[0];
+    const answer = window.prompt('Какой тариф использовать?\n' +
+      orders.map((order, i) => (i + 1) + '. ' + order.tariff?.name).join('\n'));
+    if (answer === null) return;
+    const order = /^\d+$/u.test(answer.trim()) && orders[Number(answer) - 1];
+    if (!order) window.alert('Укажите номер тарифа из списка.');
+    return order;
+  }
+
+  function rtOrdersWithComment() {
+    const orders = readRtOrders();
+    const matching = selectedRtTariff && orders.filter(order =>
+      order.tariff?.name === selectedRtTariff.name && order.tariff?.speed === selectedRtTariff.speed);
+    const finalComment = rtCommentField()?.value.trim();
+    return (matching?.length === 1 ? matching : orders).map(order => ({
+      ...order,
+      details: {
+        ...order.details,
+        comment: finalComment && /(?:^|\n)ООО Онлайн Сервисы\r?\nНазвание тарифа:/u.test(finalComment)
+          ? finalComment.replace(/^(Название тарифа|Стоимость подключения|Согласованная дата подключения):[^\r\n]*/gmu, (line, label) =>
+            order.details.comment?.split('\n').find(value => value.startsWith(label + ':')) ?? line)
+          : finalComment || order.details.comment,
+      },
+    }));
+  }
+
+  async function expandRtConfigurator() {
+    const expand = document.querySelector('[data-testid="configurator-toggle-expand-all"]');
+    if (expand && /^развернуть/iu.test(expand.textContent.trim())) {
+      expand.click();
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  function mountRtComment() {
+    const save = [...document.querySelectorAll('input.saveOrderBtn, button.saveOrderBtn')].find(visible);
+    if (!save || !rtCommentField() || document.getElementById('adviser-rt-fill-comment')) return;
+    const button = document.createElement('button');
+    button.id = 'adviser-rt-fill-comment';
+    button.type = 'button';
+    button.className = 'btn-type-1';
+    button.textContent = 'Заполнить комментарий';
+    button.style.marginInlineStart = '4px';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'btn-type-1';
+    copy.textContent = 'Скопировать в Advisor без номера';
+    copy.style.marginInlineStart = '4px';
+    const editor = document.createElement('textarea');
+    editor.className = 'tarea-type-2 resize-vertical';
+    editor.setAttribute('aria-label', 'Комментарий заявки РТ');
+    editor.rows = 8;
+    editor.hidden = true;
+    editor.style.cssText = 'width:100%;margin-top:8px';
+    editor.addEventListener('input', () => {
+      const field = rtCommentField();
+      if (!field || field.disabled || field.readOnly) return;
+      field.value = editor.value;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    button.addEventListener('click', async () => {
+      await expandRtConfigurator();
+      const order = chooseRtOrder(readRtOrders());
+      if (!order) return;
+      const field = rtCommentField();
+      const generated = order.details.comment;
+      if (!generated || !field || field.disabled || field.readOnly) {
+        window.alert('Откройте выбранный тариф и проверьте, что поле «Дополнительная информация» доступно.');
+        return;
+      }
+      let existing = field.value.trimEnd();
+      if (lastGeneratedRtComment && existing.includes(lastGeneratedRtComment)) {
+        existing = existing.replace(lastGeneratedRtComment, generated);
+      } else if (/(?:^|\n)ООО Онлайн Сервисы\r?\nНазвание тарифа:/u.test(existing)) {
+        if (!window.confirm('Заменить ранее собранный комментарий о тарифе?')) return;
+        existing = existing.replace(/(^|\n)ООО Онлайн Сервисы\r?\nНазвание тарифа:[\s\S]*$/u, (_, prefix) => prefix + generated);
+      } else {
+        existing = [existing, generated].filter(Boolean).join('\n');
+      }
+      if (field.maxLength > 0 && existing.length > field.maxLength) {
+        window.alert('Комментарий превышает допустимую длину. Сократите текст в поле «Дополнительная информация».');
+        return;
+      }
+      selectedRtTariff = order.tariff;
+      lastGeneratedRtComment = generated;
+      if (field.maxLength > 0) editor.maxLength = field.maxLength;
+      editor.value = existing;
+      editor.hidden = false;
+      editor.dispatchEvent(new Event('input'));
+    });
+    copy.addEventListener('click', async () => {
+      await expandRtConfigurator();
+      const order = chooseRtOrder(rtOrdersWithComment());
+      if (!order) return;
+      if (!order.tariff) {
+        window.alert('Выберите тариф в веб-компоненте РТ, чтобы скопировать заявку без номера.');
+        return;
+      }
+      GM_setClipboard(JSON.stringify({ source: 'rt-advisor', number: '', ...order }), 'text', () => {
+        copy.textContent = 'Скопировано без номера';
+      });
+    });
+    const actions = save.closest('.btn-bar') ?? save.parentElement;
+    save.after(button);
+    button.after(copy);
+    actions.after(editor);
+  }
+
   function mountOrderCopy() {
+    if (document.getElementById('adviser-rt-copy-order')) return;
     const confirmation = /Заявка\s*№\s*(\d+)\s+успешно сохранена/iu;
     const message = [...document.querySelectorAll('div, p, span')].find(element =>
       visible(element) && confirmation.test(element.textContent) &&
       ![...element.children].some(child => confirmation.test(child.textContent)));
-    if (!message || document.getElementById('adviser-rt-copy-order')) return;
-    const number = message.textContent.match(confirmation)[1];
+    if (!message) return;
     const button = document.createElement('button');
     button.id = 'adviser-rt-copy-order';
     button.type = 'button';
-    button.textContent = 'Скопировать заявку в Advisor';
+    button.className = 'btn-type-1';
+    button.textContent = 'Скопировать в Advisor';
     button.addEventListener('click', () => {
-      const name = ['Фамилия', 'Имя', 'Отчество'].map(readContact).filter(Boolean).join(' ');
-      const phone = normalizePhone(readContact('Доп. телефон'));
-      GM_setClipboard(JSON.stringify({ source: 'rt-advisor', number, details: { name, phone } }), 'text', () => {
+      const number = message.textContent.match(confirmation)?.[1];
+      const order = number && chooseRtOrder(savedRtOrders ?? readRtOrders());
+      if (!order) return;
+      GM_setClipboard(JSON.stringify({ source: 'rt-advisor', number, ...order }), 'text', () => {
         button.textContent = 'Заявка скопирована';
       });
     });
@@ -2468,10 +2906,21 @@
   }
 
   function mountRostelecom() {
+    captureRtCalendar();
     mount();
+    mountRtComment();
     mountOrderCopy();
   }
 
+  document.addEventListener('click', event => {
+    if (event.target.closest?.('.setInstallDateTime')) rtCalendarDates = undefined;
+    if (event.target.closest?.('.ts-modal-button-select, .ts-modal-button-close, #vueTimeTable #header input')) {
+      captureRtCalendar();
+    }
+    if (event.target.closest?.('.saveOrderBtn')) {
+      savedRtOrders = rtOrdersWithComment();
+    }
+  }, true);
   mountRostelecom();
   new MutationObserver(mountRostelecom).observe(document.body, { childList: true, subtree: true });
     });
