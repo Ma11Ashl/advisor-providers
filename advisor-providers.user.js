@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.101
+// @version      1.0.124
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -12,6 +12,7 @@
 // @match        https://oao.mgts.ru/step5*
 // @match        https://oao.mgts.ru/step7*
 // @match        https://eissd.rt.ru/order/phys/edit*
+// @match        https://partnerweb.beeline.ru/ngapp*
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -103,6 +104,31 @@
       describeEquipment('ТВ-приставка', fields.get('Условия ТВ-приставки'), fields.get('Цена ТВ-приставки')),
     ].filter(Boolean);
     return pieces.length ? mgtsCommentPrefix + pieces.join('. ') + '.' : '';
+  }
+
+
+  function beeTitle(value, speed) {
+    const name = value.replace(/^подписка\s+/iu,'').replace(/\s+/gu,' ').trim();
+    const rate = String(speed).match(/\d+/u)?.[0];
+    return rate && name.endsWith(' ' + rate) ? name.slice(0,-rate.length).trim() : name;
+  }
+
+  // Recheck as soon as the page changes. The timer covers value-only updates.
+  function nextFormUpdate(ms = 50) {
+    return new Promise(resolve => {
+      if (typeof MutationObserver !== 'function' || !document.body) {
+        setTimeout(resolve, ms);
+        return;
+      }
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        clearTimeout(timer);
+        setTimeout(resolve, 0);
+      });
+      const timer = setTimeout(() => { observer.disconnect(); resolve(); }, ms);
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['disabled', 'aria-expanded', 'aria-disabled', 'hidden'] });
+    });
   }
 
   const addressRegions = new Map([
@@ -358,6 +384,531 @@
     }
   }
 
+  if (host === 'partnerweb.beeline.ru' && path.startsWith('/ngapp') && document.body?.matches('body[ng-app=idmsApp]')) {
+    start('beeline.js', () => {
+  const all = (s,root=document) => [...root.querySelectorAll(s)];
+  const txt = el => (el?.innerText || el?.textContent || '').replace(/\s+/gu,' ').trim();
+  const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+  const key = s => s.toLowerCase().replace(/ё/gu,'е').replace(/[.,]/gu,'').trim();
+  const find = (s,re,root) => all(s,root).find(el => visible(el) && re.test(txt(el)));
+  const links = 'a,button,[ng-click]';
+  const cityInput = () => document.querySelector('input[ng-model="obj.fil"][placeholder="Населенный пункт"]');
+  function field(re) {
+    return all('input,select,textarea').find(el => visible(el) && re.test([el.name,el.placeholder,el.getAttribute('ng-model'),txt(el.labels?.[0]),txt(el.previousElementSibling),...['.field','.grid__box'].map(sel=>txt(el.closest(sel)?.querySelector('label,.title,.field__title'))),txt(el.parentElement).length < 40 ? txt(el.parentElement) : ''].join(' ')));
+  }
+  const value = re => field(re)?.value?.trim() || '';
+  const put = (input,val) => {
+    input.focus();
+    input.value = val;
+    for (const type of ['input','change']) input.dispatchEvent(new Event(type,{bubbles:true}));
+  };
+  const panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;background:white;padding:10px;max-width:350px;box-shadow:0 2px 10px #0003;border-radius:8px;color:#222';
+  const status = document.createElement('div');
+  function say(message) { status.textContent = message; }
+  function action(title,run) {
+    const button = document.createElement('button');
+    button.type='button';
+    button.textContent=title;
+    button.style.cssText='background:#ffd534;border:0;padding:8px;margin:3px;cursor:pointer;border-radius:5px';
+    button.onclick=async () => {
+      button.disabled=true;
+      try { await run(); } catch(e) { say(e.message); } finally { button.disabled=false; }
+    };
+    panel.append(button);
+    return button;
+  }
+  async function until(read,message,timeout=5000) {
+    const end=Date.now()+timeout;
+    do {
+      const result=read();
+      if(result) return result;
+      await nextFormUpdate();
+    } while(Date.now()<end);
+    throw Error(message);
+  }
+  const streetType=/^(?:ул(?:ица)?|проспект|пр-?кт|пр-т|пл(?:ощадь)?|пер(?:еулок)?|б-р|бульвар|ш(?:оссе)?|проезд|наб(?:ережная)?|мкр)\.?$/iu;
+  function streetParts(s) {
+    const words=s.replace(/\([^)]*\)/gu,'').replace(/[‐‑–—]/gu,'-').trim().split(/\s+/u);
+    const type=streetType.test(words.at(-1)) ? words.pop() : streetType.test(words[0]) ? words.shift() : '';
+    return [key(words.join(' ')),key(type).replace(/^пр(?:-?кт|-т)$/u,'проспект').replace(/^ул$/u,'улица').replace(/^пл$/u,'площадь').replace(/^пер$/u,'переулок').replace(/^б-р$/u,'бульвар')];
+  }
+  async function address() {
+    const started=performance.now();
+    clearPending();
+    const raw=await navigator.clipboard.readText();
+    const data=parseAddressFields(raw);
+    for(const part of raw.split(/[;\r\n]+/u)){
+      const m=part.match(/^\s*(подъезд|этаж|домофон|код домофона|фио клиента|телефон клиента)\s*:\s*(.*?)\s*$/iu);
+      if(m && m[2] && !/^пусто$/iu.test(m[2])) data.set(key(m[1]),m[2]);
+    }
+    const regionName=key(data.get('регион')||'');
+    const district=key(data.get('район')||'').replace(/^(?:г|город|го|городской округ|р-н|район)\s+|\s+(?:р-н|район|го)$/gu,'');
+    const area=/(?:^|\s)(?:область|обл|край|республика|респ|автономный округ|ао)(?:\s|$)/u.test(regionName);
+    // Advisor can put a Moscow district in the locality field.
+    const moscow=/^(?:(?:г|город)\s*)?москва$/u.test(regionName);
+    let city=moscow ? 'москва' : key(data.get('населенный пункт') || data.get('город') || (area ? district : regionName || district)).replace(/^(г|город|п|пос|с) /u,'');
+    const [street,type]=streetParts(data.get('улица')||'');
+    // Keep the full name for comparison, shorten only the search query.
+    const initialQuery=streetParts(street)[0] || street;
+    const ordinal=/^(.+?) (\d+-(?:я|й|е|ая|ый|ой|ое))$/u;
+    const canonical=name=>name.replace(/^им(?:ени)?\s+/u,'').replace(ordinal,'$2 $1');
+    const matchesStreet=value=>{
+      const [name,t]=streetParts(value);
+      return canonical(name)===canonical(street) && (!t || !type || t===type);
+    };
+    const alternate=ordinal.test(initialQuery) ? canonical(initialQuery)
+      : initialQuery.replace(/^(\d+-(?:я|й|е|ая|ый|ой|ое)) (.+)$/u,'$2 $1');
+    const words=(data.get('улица')||'').trim().split(/\s+/u);
+    if(streetType.test(words.at(-1))) words.pop();
+    else if(streetType.test(words[0])) words.shift();
+    const original=key(words.join(' '))===initialQuery ? words.join(' ') : initialQuery;
+    const lastWord=original.split(' ').at(-1);
+    const retry=alternate!==initialQuery ? alternate :
+      (/^[а-яё-]{4,}$/iu.test(lastWord) ? lastWord : original);
+    const queries=[original,retry,initialQuery];
+    let query=initialQuery;
+    const house=data.get('дом');
+    const block=data.get('корпус')||data.get('блок')||'';
+    if(area && !city) throw Error('В заявке нет города или района. Уточните населённый пункт.');
+    if(!city || !street || !house) throw Error('Скопируйте адрес из Advisor.');
+    const input=cityInput();
+    const displayedCity=key(input?.value||'');
+    const cityName=displayedCity.split(',').at(-1).trim().replace(/^(г|город|п|пос|с) /u,'');
+    let chosenCity=cityName===city ? displayedCity : city;
+    const streetField=()=>all('input[ng-model$=".streetPattern"]').find(visible);
+    const houseField=()=>all('input[ng-model$=".filters.searchHouses"],input[placeholder="Дом"],input[ng-model$=".housePattern"]').find(visible);
+    const old=houseField();
+    const housePanel=()=>all('[ng-if$=".displayMode.houses"]').find(visible) || houseField();
+    const originalPanel=housePanel();
+    let panelAt=0;
+    function renderingHouses(){
+      const panel=housePanel();
+      if(!panel || panel===originalPanel) { panelAt=0; return false; }
+      // Angular may render the house list before filling its address heading.
+      if(!panelAt) panelAt=Date.now();
+      return Date.now()-panelAt<3000;
+    }
+    const loading=()=>all('[ng-if="checkaddressAbstractController.loading"]').some(visible);
+    const sameCity=()=>[city,chosenCity].includes(key(cityInput()?.value||''));
+    const deadline=Date.now()+25000;
+    const resultLinks=()=>all('a[ng-click*="setStreetData"],a[href*="/checkaddress/city/"][href*="/street/"]').filter(visible);
+    const previousLinks=new Set(resultLinks());
+    function confirmedStreet() {
+      const filter=houseField();
+      if(loading()) return false;
+      const houses=filter?.closest('[ng-if$=".displayMode.houses"]') || housePanel();
+      if(!filter && !houses) return false;
+      const cityLink=houses?.querySelector('a[ng-click*=".setCityData("]') ||
+        all('a[ng-click*=".setCityData("],a[href*="search?cityPattern="]').find(visible);
+      if(!cityLink) {
+        if(!sameCity()) return false;
+        return all('a.link').some(a=>{
+          if(!visible(a) || key(txt(a))!==city) return false;
+          const [name,t]=streetParts(txt(a.parentElement).slice(txt(a).length).replace(/^[,\s]+/u,''));
+          return canonical(name)===canonical(street) && (!type || t===type);
+        });
+      }
+      if(![chosenCity,city].includes(key(txt(cityLink)))) return false;
+      // The selected street can be plain text or split between several spans.
+      const row=cityLink.parentElement;
+      const label=txt(row).slice(txt(cityLink).length).replace(/^[,\s]+/u,'');
+      return [label,...all('span',row).filter(visible).map(txt)].some(value=>{
+        const [name,t]=streetParts(value);
+        return canonical(name)===canonical(street) && (!type || t===type);
+      });
+    }
+    let requestedAt=0;
+    let picked=confirmedStreet(), searches=0, readySince=0, previous, candidate, candidateSince=0;
+    if(!picked) {
+      say('Ищу город и улицу…');
+      const menu=input.closest('.custom-combobox');
+      const region=regionName.replace('московская область','мо').replace(' область',' обл');
+      const fallback=regionName.replace(/^(?:г|город)\s+/u,'');
+      const cities=[...new Set([city,fallback].filter(Boolean))];
+      let choice;
+      for(const name of cities) {
+        if(name!==city) say('Ищу по региону «'+name+'»…');
+        put(input,name);
+        const end=Date.now()+(name===cities.at(-1) ? 5000 : 850);
+        do {
+          await nextFormUpdate();
+          if(key(input.value)!==name) throw Error('Город изменён. Автопоиск остановлен.');
+          const choices=all('li a',menu).filter(a=>visible(a) && key(txt(a).split(',').at(-1)).replace(/^(г|город|п|пос|с) /u,'')===name);
+          const local=choices.filter(a=>region && key(txt(a)).startsWith(region+','));
+          if(choices.length===1 || local.length===1) {
+            choice=local[0] || choices[0];
+            city=name;
+            break;
+          }
+        } while(Date.now()<end);
+        if(choice) break;
+      }
+      if(!choice) throw Error('Уточните город в списке Билайна.');
+      chosenCity=key(txt(choice));
+      if(confirmedStreet()) picked=true;
+      else choice.click();
+      say('Жду загрузки улиц города…');
+    }
+    let settlingUntil=0, expandedAt=0;
+    while(!picked && Date.now()<deadline) {
+      await nextFormUpdate(45);
+      const current=streetField();
+      const now=Date.now();
+      if(confirmedStreet()) { picked=true; break; }
+      if(renderingHouses() || loading() || !sameCity() || !current) {
+        readySince=0;
+        candidate=null;
+        continue;
+      }
+      if(previous!==current || !readySince) {
+        previous=current;
+        readySince=now;
+      }
+      const links=resultLinks();
+      // A pending route change can reset the input even when the correct results arrive.
+      if(searches) {
+        const matches=links.filter(a=>{
+          const label=txt(a);
+          if(/(?:^|[(_\s])дубль(?:$|[)_\s])/iu.test(label)) return false;
+          const prefix=a.previousElementSibling;
+          if(prefix?.matches('[ng-if*="selectedCity"]') && !key(txt(prefix)).endsWith(city)) return false;
+          const [name,t]=streetParts(label.split(',').at(-1));
+          return canonical(name)===canonical(street) && (!type || t===type);
+        });
+        if(matches.length===1) {
+          if(candidate!==matches[0]) { candidate=matches[0]; candidateSince=now; }
+          if(now-candidateSince<35) continue;
+          candidate.click();
+          picked=true;
+          break;
+        }
+        candidate=null;
+        const h=houseField();
+        if(h && h!==old && !links.length && all('a.link').some(a=>{
+          const [name,t]=streetParts(txt(a).split(',').at(-1));
+          return visible(a) && canonical(name)===canonical(street) && (!type || type===t);
+        })) { picked=true; break; }
+        // Beeline can expand a short query before rendering the house table.
+        if(current.value.trim() && key(current.value)!==key(query)) {
+          if(!matchesStreet(current.value)) throw Error('Улица изменена. Автопоиск остановлен.');
+          if(!expandedAt) expandedAt=now;
+          if(now-expandedAt<4000) continue;
+        } else expandedAt=0;
+        const empty=!links.length && !h &&
+          all('[ng-if*="streets"],[ng-show*="streets"],.grid__box').some(node=>
+            visible(node) && node.childElementCount<2 && /^Улицы не найдены[.!]?$/iu.test(txt(node)));
+        if(!links.length && !empty && current.value.trim()) continue;
+        if(now-requestedAt<450 || now-readySince<150) continue;
+        if(matches.length>1 || searches>=3 || settlingUntil) {
+          // The city-wide list can stay visible while the house view is loading.
+          if(!settlingUntil) {
+            settlingUntil=now+4000;
+            say('Жду список домов на улице «'+street+'»…');
+          }
+          if(now<settlingUntil) continue;
+          throw Error('Выберите улицу «'+street+'» вручную. Точного однозначного совпадения нет.');
+        }
+      }
+      // Changing city starts a separate search that clears streetPattern when it finishes.
+      if(!searches) {
+        const cityResults=links.some(link=>{
+          const prefix=link.previousElementSibling;
+          return prefix?.matches('[ng-if*="selectedCity"]')
+            ? key(txt(prefix))===chosenCity
+            : !previousLinks.has(link);
+        });
+        // Some cities do not return an initial list.
+        if(now-readySince<(cityResults ? 0 : 360)) continue;
+      }
+      const search=all('button[ng-click$=".searchPattern()"]').find(visible);
+      if(!search || search.disabled) continue;
+      query=queries[searches % queries.length];
+      say((searches ? 'Повторяю поиск' : 'Ищу улицу')+' «'+query+'»…');
+      // Re-enter through a distinct value so Angular sees a change even after a stale search.
+      if(searches && key(current.value)===key(query)) put(current,query.slice(0,-1));
+      put(current,query);
+      current.blur();
+      const submitAt=Date.now()+(searches ? 100 : 40);
+      while(Date.now()<submitAt && !confirmedStreet() && !renderingHouses()) {
+        await nextFormUpdate(Math.max(1,submitAt-Date.now()));
+      }
+      if(confirmedStreet()) { picked=true; break; }
+      if(renderingHouses()) continue;
+      readySince=Date.now();
+      if(current!==streetField() || key(current.value)!==key(query) || !sameCity() || loading() || !search.isConnected) continue;
+      requestedAt=Date.now();
+      searches++;
+      search.click();
+    }
+    if(!picked) throw Error('За 25 секунд не удалось выбрать улицу «'+street+'». Проверьте список Билайна.');
+    say('Ищу дом '+house+'…');
+    const target=await until(()=>houseField(),'Улица выбрана. Выберите дом '+house+' вручную.',15000);
+    const number=house+(block?' к '+block.replace(/^к(?:орпус)?\.?\s*/iu,''):'')+(data.get('стр')?' стр '+data.get('стр'):'');
+    const compact=s=>s.toLowerCase().replace(/a/gu,'а').replace(/\s+/gu,'');
+    function exactHouse() {
+      const scope=houseField()?.closest('[ng-if$=".displayMode.houses"]') || document;
+      const selector='tr td:first-child a,tr th:first-child a,a[ng-click*=".clickHouse("]';
+      const matches=all(selector,scope).filter(a=>{
+        if(!visible(a)) return false;
+        const label=a.cloneNode(true);
+        label.querySelectorAll('.ng-hide,[hidden]').forEach(el=>el.remove());
+        return compact(label.textContent)===compact(number);
+      });
+      return matches.length===1 && matches[0];
+    }
+    // The full table often already contains the house. Filtering can rebuild its rows.
+    let link=exactHouse();
+    if(!link) {
+      if(target.value) put(target,'');
+      link=exactHouse();
+    }
+    if(!link) {
+      put(target,house.match(/^\d+/u)?.[0] || house);
+      link=await until(exactHouse,'Выберите дом '+number+' вручную.',12000);
+    }
+    const id=(link.getAttribute('href-dis') || link.href || '').match(/house_id\/(\d+)/u)?.[1];
+    if(id){
+      const [surname,name,...rest]=(data.get('фио клиента')||'').split(/\s+/u);
+      sessionStorage.setItem(pendingKey,JSON.stringify({
+        id,expires:Date.now()+600000,
+        contact:{client_surname:surname,client_name:name,client_patrony:rest.join(' '),
+          phone_number_1:normalizePhone(data.get('телефон клиента')||'')},
+        fields:{flat:data.get('квартира')||'0',entrance:data.get('подъезд')||'0',
+          floor:data.get('этаж')||'0',intercom_code:data.get('домофон')||data.get('код домофона')||'0'}
+      }));
+    }
+    link.click();
+    if(!id && data.get('квартира')) put(await until(()=>field(/flat|apartment|квартир/iu),'Введите квартиру вручную.'),data.get('квартира'));
+    say('Дом найден за '+((performance.now()-started)/1000).toFixed(1)+' с. Подтвердите условия.');
+    resumeAddress();
+  }
+  const pendingKey='advisor.beeline.pendingAddress';
+  function clearPending(){ sessionStorage.removeItem(pendingKey); }
+  let filling=false;
+  async function resumeAddress(){
+    const route=()=>location.hash.match(/^#!\/newaddress\/connect_ticket\/house_id\/(\d+)(?:[/?]|$)/u)?.[1];
+    const id=route();
+    if(!id || filling) return;
+    const saved=sessionStorage.getItem(pendingKey);
+    if(!saved) return;
+    const pending=JSON.parse(saved);
+    if(pending.id!==id || Date.now()>pending.expires) return clearPending();
+    filling=true;
+    const check=()=>all('button[ng-click="$abonCtrl.checkAddress()"]').find(visible);
+    const read=name=>all('input[ng-model="$abonCtrl.data.'+name+'"]').find(visible);
+    const entries=Object.entries(pending.fields);
+    try {
+      const message='Проверьте адрес вручную.';
+      await until(()=>route()!==id || (check() && entries.every(([name])=>read(name))),message,15000);
+      if(route()!==id || sessionStorage.getItem(pendingKey)!==saved) return;
+      clearPending();
+      for(const [name,val] of entries){
+        const input=read(name);
+        if(!input.value.trim()) put(input,val);
+      }
+      const contact=pending.contact || {};
+      for(const [name,val] of Object.entries(contact)){
+        const input=read(name);
+        if(!val || !input || input.disabled || input.readOnly) continue;
+        const blank=name==='phone_number_1' ? /^7?$/u.test(input.value.replace(/\D/gu,'')) : !input.value.trim();
+        if(blank) put(input,val);
+      }
+      const manual='Адрес заполнен. Проверьте ФИО и телефон, затем нажмите «Проверить» вручную.';
+      if(!contact.phone_number_1 || !contact.client_surname || !contact.client_name) return say(manual);
+      await nextFormUpdate(100);
+      const button=await until(()=>route()!==id || (check()?.disabled===false && check()),message,4000);
+      if(route()!==id) return;
+      for(const [name,val] of Object.entries(contact)){
+        if(!val) continue;
+        const input=read(name);
+        if(!input || input.classList.contains('ng-invalid') ||
+          (name==='phone_number_1' ? normalizePhone(input.value) : input.value.trim())!==val) return say(manual);
+      }
+      if(!entries.every(([name,val])=>read(name)?.value.trim()===val)) throw Error(message);
+      button.click();
+      say('Адрес передан на проверку.');
+    } catch(error){
+      if(sessionStorage.getItem(pendingKey)===saved) clearPending();
+      say(error.message);
+    } finally { filling=false; }
+  }
+  window.addEventListener('hashchange',resumeAddress);
+  resumeAddress();
+  function subscriber() {
+    const phone=all('check-phone').find(visible);
+    if(phone) {
+      const type=txt(phone.querySelector('[initby="$ctrl.selectedType"] .ui-selectmenu-text'));
+      const mnp=/mnp|мнп/iu.test(type);
+      if(/^доставка sim$/iu.test(type)) return {mnp:0};
+      const checks=all('[ng-repeat*="chekInfo"]',phone).filter(visible);
+      const result=phone.querySelector('[ng-show*="checkResult"] [ng-class*="phoneMNPInfo"]');
+      const number=phone.querySelector('input[ng-model="$ctrl.phoneNum"]');
+      const valid=number?.value.replace(/\D/gu,'').length>=10 && (mnp
+        ? result && visible(result) && !result.matches('.color-red-dark,.color-red') && !!txt(result)
+        : /абонент билайн/iu.test(type) && checks.length>0 &&
+          checks.every(row=>row.querySelector('.color-green-dark[ng-class*="isResCheck"]')));
+      return {mnp:Number(mnp),bad:valid?null:phone.querySelector('[select-simple]')||phone};
+    }
+    if(document.querySelector('check-phone')) return {};
+    const label=find('label,span,div,strong,th',/^Тип абонента$/iu);
+    if(!label) return {};
+    let row=label.parentElement;
+    while(row && row!==document.body && !row.querySelector('select,input,[role=combobox],.dropdown-toggle')) row=row.parentElement;
+    if(!row || row===document.body) return {bad:label};
+    const select=row.querySelector('select');
+    const type=txt(select?.selectedOptions[0] || row.querySelector('.dropdown-toggle,[role=combobox]')) || row.querySelector('input')?.value || '';
+    const mnp=/mnp|мнп/iu.test(type);
+    if(/^доставка sim$/iu.test(type)) return {mnp:0};
+    const group=row.parentElement;
+    const success=find('.alert-success,.text-success,.success,[class*="success"],[ng-if*="Success"]',/успеш|проверен|соответствует|доступен/iu,group);
+    const valid=(mnp || /абонент билайн/iu.test(type)) && success && !/не\s*(?:успеш|проверен|соответствует|доступен)/iu.test(txt(success)) && !all('.alert-danger,.error,.ng-invalid',group).some(visible);
+    return {mnp:Number(mnp),bad:valid?null:row};
+  }
+  function collect() {
+    const heading=find('div,span,h2,h3,h4,strong,b',/^Выбранные сервисы$/iu);
+    if(!heading) return;
+    let box=heading.parentElement;
+    while(box && box!==document.body && !box.querySelector('tr')) box=box.parentElement;
+    if(!box || box===document.body) return;
+    const summary=all('tr[ng-repeat^="item in summary"],tr[ng-repeat^="item in one_time"]',box).filter(visible);
+    const rows=summary.length?summary:all('tr',box).filter(visible);
+    const line=re=>rows.find(r=>re.test(txt(r)));
+    const speed=txt(line(/интернет.*\d+\s*мбит/iu)).match(/\d+\s*мбит\/с/iu)?.[0] || '';
+    const mobile=line(/мобильный тариф/iu);
+    const cards=all('[ng-repeat*="tariff" i],[ng-repeat*="offer" i],[ng-repeat*="package" i]');
+    const selected=cards.filter(card=>visible(card) && card.querySelector('input:checked,.switch--on,[aria-checked=true]') && /мбит/iu.test(txt(card)));
+    const card=selected.find(c=>!selected.some(other=>other!==c && c.contains(other)));
+    const title=card && find('[ng-bind*="name" i],a.link,.link',/./u,card);
+    const active=all('label[for^="bundle_"]').find(l=>visible(l) && (l.control?.checked || !l.classList.contains('title--normal')));
+    const compact=txt(mobile?.cells[1]?.querySelector('span.ng-binding'));
+    const full=beeTitle(txt(active),speed);
+    const raw=(compact && /\s+(?:юг|север|восток|запад|центр|москва)$/iu.test(full) ? compact : full) || compact || txt(title) || txt((mobile || line(/тариф|интернет/iu))?.cells[1]).replace(/\s+[a-z]+\d+[a-z\d]*$/iu,'');
+    const name=beeTitle(raw,speed);
+    if(!name || /^\d+\s*мбит/iu.test(name)) return;
+    function gear(re) {
+      const equipment=line(re);
+      if(!equipment) return 'Отказ';
+      return /рассроч/iu.test(txt(equipment))?'рассрочка':/аренд/iu.test(txt(equipment))?'аренда':'покупка';
+    }
+    const tvBox=gear(/приставк|stb/iu);
+    const abon=(name,fallback)=>document.querySelector('input[ng-model="$abonCtrl.data.'+name+'"]')?.value.trim() ?? value(fallback);
+    const details={
+      name:[abon('client_surname',/фамилия|lastname|surname/iu),abon('client_name',/(?:^|\s)имя|firstname/iu),abon('client_patrony',/отчество|middleName|patronym/iu)].filter(Boolean).join(' '),
+      flat:abon('flat',/квартир|flat|apartment/iu),floor:abon('floor',/этаж|floor/iu),entrance:abon('entrance',/подъезд|entrance/iu),
+      mnp:subscriber().mnp||0,router:gear(/роутер|маршрутизатор|router/iu),tvBox
+    };
+    const tag=txt(active?.closest('[ng-repeat^="bundle in "]')?.querySelector('[ng-if="bundle._data.usss_params.tag"]'));
+    const minutes=tag.match(/(\d+)\s*мин/iu)?.[1];
+    const gb=tag.match(/(\d+)(?:\s*\+\s*\d+)?\s*гб/iu)?.[1];
+    return {source:'beeline-advisor',number:'',tariff:{name,speed,minutes,gb},details,switches:{mobile:!!mobile,tv:!!line(/кино[ ]?поиск|iptv|тв[- ]|приставк/iu)}};
+  }
+  const months='январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь'.split(' ');
+  const iso=(d,m,y)=>[y,String(m).padStart(2,'0'),String(d).padStart(2,'0')].join('-');
+  function earliest() {
+    const dates=[];
+    for(const calendar of all('.schedules-calendar').filter(visible)) {
+      const [month,year]=txt(calendar.querySelector('.schedules-calendar__caption')).toLowerCase().split(' ');
+      const m=months.indexOf(month)+1;
+      if(!m || !/^20\d\d$/u.test(year)) continue;
+      for(const day of all('.schedules-calendar__day[ng-click*="close($day)"]',calendar)) {
+        if(visible(day) && /^\d{1,2}$/u.test(txt(day)) && !day.matches('[aria-disabled=true]')) {
+          dates.push(iso(txt(day),m,year));
+        }
+      }
+    }
+    if(dates.length) return dates.sort()[0];
+    for(const table of all('table').filter(visible)) {
+      const header=(txt(table.querySelector('caption'))+' '+txt(table.previousElementSibling)+' '+txt(table.querySelector('thead'))).toLowerCase().match(/([а-я]+)\s+(20\d\d)/u);
+      if(!header || !months.includes(header[1])) continue;
+      for(const cell of all('tbody td',table)) {
+        if(!/^\d{1,2}$/u.test(txt(cell)) || /disabled|closed|busy|full|blocked|unavailable|other-month/iu.test(cell.className) ||
+          cell.matches('[aria-disabled=true]') || cell.querySelector(':disabled,.disabled') || !cell.matches('[ng-click],:has(button,a,[ng-click])')) continue;
+        const day=iso(txt(cell),months.indexOf(header[1])+1,header[2]);
+        if(new Date(day+'T23:59:59').getTime()>=Date.now()) dates.push(day);
+      }
+    }
+    return dates.sort()[0];
+  }
+  let order,orderUrl;
+  function schedule() {
+    if(!order) return;
+    const first=earliest();
+    if(first) order.details.earliest=first;
+    const fieldDate=all('input[ng-model="schedule.date"]').find(visible);
+    const date=(fieldDate?.value ?? value(/date|дат[ау]/iu)).trim().match(/^(\d\d)\.(\d\d)\.(\d{4})$/u);
+    if(fieldDate) {
+      delete order.details.selectedTime;
+      if(!date) { delete order.details.selected; return; }
+    }
+    if(date) order.details.selected=iso(...date.slice(1));
+    const interval=all(fieldDate ? '[ng-model="schedule.cell"] .ui-select-match-text' : 'select,input,.dropdown-toggle,[role=combobox]').filter(visible).map(x=>txt(x.selectedOptions?.[0])||x.value||txt(x)).find(x=>/^\d\d?:\d\d\s*[-–—]\s*\d\d?:\d\d$/u.test(x));
+    if(interval) order.details.selectedTime=interval.replace(/\s*[-–—]\s*/u,'-');
+  }
+  function copy() {
+    const data=order?.number ? order : collect() || order;
+    if(!data) throw Error('Не удалось прочитать выбранный тариф.');
+    GM_setClipboard(JSON.stringify(data));
+    const {earliest:first,selected,selectedTime}=data.details;
+    const format=d=>d.split('-').reverse().join('.');
+    say(['Скопировано в Advisor '+(data.number?'№'+data.number:'без номера'),data.tariff.name+' '+data.tariff.speed,
+      first && 'Ближайшая '+format(first),selected && 'Выбрана '+format(selected)+' '+(selectedTime||'')].filter(Boolean).join(' · '));
+  }
+  const paste=action('Вставить адрес',address);
+  const exportButton=action('Скопировать в Advisor',()=>{schedule();copy();});
+  panel.append(status);
+  document.body.append(panel);
+  document.addEventListener('click',event=>{
+    if(order && event.target.closest('.schedules-calendar__day')) schedule();
+    const button=event.target.closest('button,a,[role=button]');
+    if(!button || !/^(Посчитать стоимость пакета|Назначить в график)$/iu.test(txt(button))) return;
+    const {bad}=subscriber();
+    if(bad) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      bad.style.outline='2px solid red';
+      bad.scrollIntoView({block:'center'});
+      setTimeout(()=>bad.style.removeProperty('outline'),6000);
+      say('Выберите Тип абонента или осуществите проверку');
+      return;
+    }
+    if(/^Посчитать/iu.test(txt(button))) return;
+    if(!/Назначение в график/iu.test(txt(document.body)) && find('div,span,h2,h3,h4,strong,b',/^Выбранные сервисы$/iu)) order=collect();
+    schedule();
+    try { copy(); } catch(e) { say(e.message); }
+  },true);
+  function refresh() {
+    paste.hidden=!cityInput();
+    exportButton.hidden=!paste.hidden;
+    if(cityInput()) { order=null; return; }
+    if(order?.number && find('div,span,h2,h3,h4,strong,b',/^Выбранные сервисы$/iu) &&
+       !find('.modal,.modal-content,[role=dialog],.popup',/создана заявка на подключение/iu) &&
+       !/Назначение в график/iu.test(txt(document.body)) && location.href!==orderUrl) order=null;
+    for(const label of all('label[for^="bundle_"]')) {
+      const card=label.closest('[ng-repeat^="bundle in "]');
+      if(card && /не\s*подкл\.?/iu.test(txt(label)) && !label.control?.checked) card.style.display='none';
+    }
+    for(const title of all('a.link,.link--dotted,[ng-bind*="name" i]')) {
+      if(!visible(title) || !/не\s*подкл\.?$/iu.test(txt(title))) continue;
+      const card=title.closest('[ng-repeat*="tariff" i],[ng-repeat*="offer" i],[ng-repeat*="package" i],tr');
+      if(card) card.style.display='none';
+    }
+    if(!order) return;
+    const dialog=find('.modal,.modal-content,[role=dialog],.popup',/создана заявка на подключение/iu);
+    const id=txt(dialog).match(/создана заявка на подключение\s*№\s*(\d+)/iu)?.[1];
+    if(id && !order.number) { orderUrl=location.href; order.number=id; copy(); }
+    if(order.number) schedule();
+    const error=find('.alert-danger,.alert-error,[role=alert],.error',/номер|sim|сим-карт|абонент|мнп|mnp/iu);
+    if(error && status.textContent!==txt(error)) say(txt(error));
+  }
+  let queued=false;
+  new MutationObserver(()=>{
+    if(!queued) { queued=true; setTimeout(()=>{queued=false;refresh();},100); }
+  }).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['class']});
+  refresh();
+    });
+  }
+
   if (host === 'adviser-new.101internet.ru' || host === 'stage.adviser-new.101internet.ru') {
     start('advisor.js', () => {
   function parseOrderClipboard(text) {
@@ -410,6 +961,9 @@
     } catch {
       return;
     }
+    if (data?.source === 'beeline-advisor' && typeof data.number === 'string' &&
+        /^\d*$/u.test(data.number) && typeof data.tariff?.name === 'string' && data.tariff.name &&
+        data.details && data.switches) return { ...data, provider: 'билайн' };
     if (data?.source === 'rt-advisor' && typeof data.number === 'string' &&
         (/^\d+$/u.test(data.number) || (!data.number && typeof data.tariff?.name === 'string' && data.tariff.name.trim()))) {
       const details = data.details ?? {};
@@ -572,10 +1126,33 @@
     return bestPrice ?? bySpeed[0] ?? candidates[0];
   }
 
+  function pickBee(options, expected, speed, info) {
+    const title = text => beeTitle(text.split('[')[0], speed).toLowerCase().replace(/[.\s]+/gu,' ').trim();
+    const family = text => text.replace(/^bee\s+/u,'').split(' ')[0];
+    const wanted = title(expected);
+    const rate = rtTariffRate(speed);
+    let first, best, score = -1;
+    for (const option of options) {
+      const text = option.textContent.trim();
+      const name = title(text);
+      if (!name || /^(?:[-–—]+|выберите|не выбран)|не\s*подкл/iu.test(name)) continue;
+      first ??= option;
+      if (rate && rtTariffRate(text) !== rate) continue;
+      const rank = name === wanted ? 6 : family(name) === family(wanted) ? 3 : 0;
+      if (!rank) continue;
+      const points = rank + Number(!!info.minutes && text.match(/минуты\s*[-:]\s*(\d+)/iu)?.[1] === String(info.minutes))
+        + Number(!!info.gb && text.match(/GB\s*[-:]\s*(\d+)/iu)?.[1] === String(info.gb));
+      if (points > score) { best = option; score = points; }
+    }
+    info.fallback = !best && !!first;
+    return best || first;
+  }
+
   async function chooseAdvisorOption(label, expected, path, {
-    chooseAlternative = false, waitForReload = false, speed = '', rtTariff = false, monthlyPrice, timeout,
+    beeInfo = {},
+    chooseAlternative = false, waitForReload = false, speed = '', bee = false, rtTariff = false, monthlyPrice, timeout,
   } = {}) {
-    const normalize = value => value.trim().toLocaleLowerCase('ru')
+    const normalize = value => (bee ? beeTitle(value.split('[')[0], speed).replace(/[.\s]+/gu, '') : value).trim().toLocaleLowerCase('ru')
       .replace(/ё/gu, 'е').replace(/\s+/gu, ' ').split(' [')[0];
     const wanted = normalize(expected);
     const rate = value => value.match(/(?:скорость\s*:\s*)?(\d+)\s*(мбит|гбит)\s*\/\s*с/iu)?.slice(1).join(' ').toLowerCase();
@@ -590,7 +1167,7 @@
     while (Date.now() < deadline && location.pathname === path) {
       const current = advisorField(label);
       if (!current || current.disabled || current.getAttribute('aria-disabled') === 'true') {
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await nextFormUpdate();
         continue;
       }
       const selectedText = current.selectedOptions?.[0]?.textContent ?? current.value ?? current.textContent;
@@ -609,13 +1186,14 @@
       }
       if (chooseAlternative ? alternative && selected === alternative
         : rtTariff && clicked ? !expanded && rtTariffKey(selected) === rtTariffKey(normalize(clicked.textContent))
+          : bee ? !!clicked && !expanded && selected === normalize(clicked.textContent)
           : selected === wanted && (!expectedRate || clicked || rate(selectedText) === expectedRate) &&
             (!rtTariff || typedIn !== current && (!Number.isFinite(monthlyPrice) || rtAdvisorPrice(selectedText) === monthlyPrice))) return true;
       const listId = current.getAttribute('aria-controls') || current.getAttribute('aria-owns') ||
         autocomplete?.getAttribute('aria-owns') ||
         (expanded && current.id ? current.id + '-listbox' : '');
       const list = listId ? document.getElementById(listId) : null;
-      if (!rtTariff && !waitForReload && (label === 'Тариф' || label === 'Тип тарифа') &&
+      if (!bee && !rtTariff && !waitForReload && (label === 'Тариф' || label === 'Тип тарифа') &&
           expanded && !list && Date.now() - started >= 450 &&
           Array.from(document.querySelectorAll('.MuiAutocomplete-noOptions'))
             .some(message => message.getClientRects().length)) {
@@ -648,7 +1226,11 @@
           : name === wanted;
       });
       const bySpeed = expectedRate ? matches.find(option => rate(option.textContent) === expectedRate) : undefined;
-      const option = rtTariff ? chooseRtTariff(options, expected, speed, monthlyPrice) : bySpeed ?? (chooseAlternative || matches.length === 1 &&
+      if (bee && (clicked || Date.now()-started < 400 || list?.getAttribute('aria-busy') === 'true')) {
+        await nextFormUpdate();
+        continue;
+      }
+      const option = bee ? pickBee(options, expected, speed, beeInfo) : rtTariff ? chooseRtTariff(options, expected, speed, monthlyPrice) : bySpeed ?? (chooseAlternative || matches.length === 1 &&
         (!expectedRate || !rate(matches[0].textContent)) || label === 'Тариф' && !expectedRate ? matches[0] : undefined);
       if (option && option !== clicked) {
         clicked = option;
@@ -665,7 +1247,7 @@
           current.dispatchEvent(new Event('input', { bubbles: true }));
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await nextFormUpdate();
     }
     if (rtTariff && location.pathname === path) {
       const terms = rtTariffKey(expected).split(' ').slice(0, 2).join(' ');
@@ -678,18 +1260,19 @@
     return false;
   }
 
-  async function chooseAdvisorTariff(provider, type, tariff, path, speed, monthlyPrice) {
+  async function chooseAdvisorTariff(provider, type, tariff, path, speed, monthlyPrice, beeInfo) {
     const providerLabel = 'Подключаемый провайдер';
     let providerSelected = await chooseAdvisorOption(providerLabel, provider, path);
     let typeSelected = false;
     let tariffSelected = false;
     for (let attempt = 0; providerSelected && location.pathname === path; attempt++) {
-      const searchOptions = { waitForReload: attempt > 0 };
+      const searchOptions = { waitForReload: attempt > 0, beeInfo };
       typeSelected = !type || await chooseAdvisorOption('Тип тарифа', type, path, searchOptions);
       tariffSelected = !tariff || (typeSelected &&
-        await chooseAdvisorOption('Тариф', tariff, path, { ...searchOptions, speed, monthlyPrice, rtTariff: provider === 'Ростелеком' }));
+        await chooseAdvisorOption('Тариф', tariff, path, { ...searchOptions, speed, monthlyPrice, bee: provider === 'билайн', rtTariff: provider === 'Ростелеком' }));
       if ((typeSelected && tariffSelected) || !tariff || attempt === 2 || location.pathname !== path) break;
 
+      if (provider === 'билайн') break;
       for (const label of ['Тариф', 'Тип тарифа']) {
         const field = advisorField(label);
         field?.closest('.MuiAutocomplete-root.Mui-expanded')?.querySelector('.MuiAutocomplete-popupIndicator')?.click();
@@ -746,6 +1329,8 @@
 
     function mount() {
       if (!location.pathname.startsWith('/orders/')) return;
+      if (!document.getElementById('bee-copy-all')) mountBeeCopy();
+      if (document.getElementById(importButtonId)) return;
       const field = findField();
       const container = field?.closest('.MuiFormControl-root') ?? field?.parentElement;
       if (!container || document.getElementById(importButtonId)) return;
@@ -773,7 +1358,7 @@
           }
           const payload = parseOrderClipboard(clipboard);
           if (!payload) {
-            window.alert('В буфере нет данных заявки МТС, МГТС или Ростелекома. Скопируйте заявку в кабинете провайдера.');
+            window.alert('В буфере нет данных заявки Билайна, МТС, МГТС или Ростелекома. Скопируйте заявку в кабинете провайдера.');
             return;
           }
 
@@ -794,6 +1379,27 @@
             input.dispatchEvent(new Event('input', { bubbles: true }));
           }
 
+          if (payload.provider === 'билайн') {
+            const { tariff, details, switches } = payload;
+            const beeInfo = { minutes: tariff.minutes, gb: tariff.gb };
+            const { providerSelected, tariffSelected } = await chooseAdvisorTariff(
+              payload.provider, '', tariff.name, path, tariff.speed, undefined, beeInfo);
+            if (location.pathname !== path) return;
+            if (!providerSelected) {
+              window.alert('Выберите провайдера «билайн» и повторите вставку.');
+              return;
+            }
+            applyAdvisorSwitches(switches);
+            fillBeeAddress(details);
+            appendAdvisorComment(details.comment, number, path, 'Билайн', '', details.selectedTime);
+            await fillAdvisorDetails(details, path, { rtSwitches: switches });
+            if (tariffSelected && beeInfo.fallback && location.pathname === path) {
+              window.alert('Совпадений нет. Выбран первый доступный тариф Билайна. Проверьте его перед сохранением.');
+            } else if (!tariffSelected && location.pathname === path) {
+              window.alert('Выберите вручную тариф «' + tariff.name + '» ' + (tariff.speed || ''));
+            }
+            return;
+          }
           if (payload.provider === 'Ростелеком') {
             const commentPrice = payload.details.comment?.match(/^Стоимость:.*без акции\s+([\d\s]+(?:[.,]\d{1,2})?)\s*₽\/мес/mu)?.[1];
             const monthlyPrice = payload.tariff?.monthlyPrice ??
@@ -863,6 +1469,52 @@
     new MutationObserver(mount).observe(document.documentElement, { childList: true, subtree: true });
   }
 
+
+  function beeAddressCard() {
+    const labels = [...document.querySelectorAll('label')].filter(x => /Оформить по этому адресу/i.test(x.textContent));
+    const selected = labels.findIndex(x => x.querySelector('input:checked') || x.control?.checked);
+    if (selected < 0) return;
+    let box = [...document.querySelectorAll('label')].filter(x => /^Квартира/u.test(x.textContent.trim()))[selected];
+    while (box && box !== document.body) {
+      const fields = [...box.querySelectorAll('label')];
+      if (fields.some(x => /^Подъезд/u.test(x.textContent.trim()))) {
+        return name => fields.find(x => x.textContent.trim().startsWith(name))?.closest('.MuiFormControl-root')?.querySelector('input');
+      }
+      box = box.parentElement;
+    }
+  }
+
+  function fillBeeAddress(details) {
+    const get = beeAddressCard();
+    if (!get) return window.alert('Отметьте адрес для переноса квартиры, этажа и подъезда.');
+    for (const [label, val] of [['Квартира',details.flat],['Этаж',details.floor],['Подъезд',details.entrance]]) {
+      const input = get(label);
+      if (!val || !input || input.disabled || input.readOnly) continue;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,String(val));
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+  }
+
+  function mountBeeCopy() {
+    const anchor = [...document.querySelectorAll('label')].find(x => /Оформить по этому адресу/i.test(x.textContent));
+    if (!anchor || document.getElementById('bee-copy-all')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'bee-copy-all';
+    button.textContent = 'Копировать всё';
+    button.style.cssText = 'background:#187337;color:white;padding:8px 12px;border:none;border-radius:4px;cursor:pointer';
+    button.onclick = () => {
+      const original = [...document.querySelectorAll('button,[role=button]')].find(x =>
+        x !== button && /^копировать вс[её]$/iu.test(x.textContent.trim()));
+      if (original && !original.disabled) return original.click();
+      const get = beeAddressCard();
+      if (!get) return window.alert('Отметьте «Оформить по этому адресу».');
+      const keys = ['Регион','Населённый пункт','Улица','Дом','Блок','Подъезд','Этаж','Квартира'];
+      if (!get('Дом')?.value) return window.alert('Проверьте выбранный адрес.');
+      GM_setClipboard(keys.map(k => k + ': ' + (get(k)?.value || 'пусто')).join(';\n'));
+    };
+    anchor.after(button);
+  }
 
   installAdvisorImport();
     });
@@ -1178,9 +1830,16 @@
     const deadline = Date.now() + 10000;
     let timer;
     let attempted = false;
+    const watcher = new MutationObserver(() => {
+      if (attempted) return;
+      watcher.disconnect();
+      window.clearTimeout(timer);
+      timer = window.setTimeout(check, 0);
+    });
 
     function stop() {
       window.clearTimeout(timer);
+      watcher.disconnect();
       field.removeEventListener('input', cancelOnEdit);
     }
 
@@ -1230,6 +1889,7 @@
           return;
         }
 
+        watcher.disconnect();
         attempted = true;
         suggestion.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
         if (suggestion.isConnected && field.value === address.query) {
@@ -1239,6 +1899,7 @@
         return;
       }
 
+      watcher.observe(document.body, {childList:true, subtree:true});
       timer = window.setTimeout(check, 50);
     }
 
@@ -1420,7 +2081,7 @@
         do {
             const result = find();
             if (result) return result;
-            await new Promise(resolve => setTimeout(resolve, 50));
+            await nextFormUpdate();
         } while (Date.now() < deadline);
         throw new Error(message);
     }
@@ -2028,7 +2689,7 @@
     do {
       const value = getValue();
       if (value) return value;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await nextFormUpdate();
     } while (Date.now() < deadline);
     throw new Error(message);
   }
@@ -2075,7 +2736,7 @@
     if (!openTree()) {
       input.focus();
       input.click();
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      if (!openTree()) await new Promise((resolve) => setTimeout(resolve, 150));
       if (!openTree()) input.parentElement.querySelector('.dropdown_arrow')?.click();
     }
     const tree = await waitFor(openTree, 'Дерево регионов РТ не открылось.');
