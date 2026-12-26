@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.124
+// @version      1.0.126
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -712,7 +712,7 @@
         const input=read(name);
         if(!val || !input || input.disabled || input.readOnly) continue;
         const blank=name==='phone_number_1' ? /^7?$/u.test(input.value.replace(/\D/gu,'')) : !input.value.trim();
-        if(blank) put(input,val);
+        if(blank) put(input,name==='phone_number_1' ? val.slice(-10) : val);
       }
       const manual='Адрес заполнен. Проверьте ФИО и телефон, затем нажмите «Проверить» вручную.';
       if(!contact.phone_number_1 || !contact.client_surname || !contact.client_name) return say(manual);
@@ -1585,10 +1585,12 @@
         row.querySelector('[class*="basket_line__variant"]')?.textContent ?? '';
       const quantity = row.querySelector('[class*="basket_line__count"]');
       const count = quantity?.querySelector('input')?.value ?? quantity?.textContent ?? '';
+      const name = row.querySelector('[data-testid="order-comment-added-equip-name"]')?.textContent?.trim() ?? '';
+      const primarySim = /^(?:sim|сим)[-‑\s]*карта\s*\(конвергент\)$/iu.test(name);
       return {
-        name: row.querySelector('[data-testid="order-comment-added-equip-name"]')?.textContent ?? '',
+        name,
         mode: mode.trim(),
-        count: Number(count.match(/\d+/u)?.[0] ?? 0),
+        count: Number(count.match(/\d+/u)?.[0] ?? (primarySim ? 1 : 0)),
       };
     });
 
@@ -1629,7 +1631,12 @@
       router: purchaseMode(/роутер/iu, 'Отказ'),
       tvBox: purchaseMode(/тв[-\s]оборудование|тв[-\s]приставка/iu, ''),
       cameras: equipment.filter((item) => /камера/iu.test(item.name)).reduce((total, item) => total + item.count, 0),
-      mnp: equipment.filter((item) => /(?:MNP|МНП)/iu.test(item.name + ' ' + item.mode)).reduce((total, item) => total + item.count, 0),
+      mnp: equipment.reduce((total, {name, mode, count}) => {
+        const transfer = /MNP|МНП/iu.test(name + ' ' + mode);
+        const sim = /^(?:sim|сим)(?:[-‑\s]*карта)?(?:\s+МТС)?(?:\s*\((?:конвергент|дополнительная)\))?$/iu.test(name) &&
+          /^(?:новая|своя)\s+(?:sim|сим)(?:[-‑\s]*карта)?$/iu.test(mode);
+        return total + (transfer || sim ? count : 0);
+      }, 0),
     };
   }
 
