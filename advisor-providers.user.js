@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.126
+// @version      1.0.128
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -1631,11 +1631,9 @@
       router: purchaseMode(/роутер/iu, 'Отказ'),
       tvBox: purchaseMode(/тв[-\s]оборудование|тв[-\s]приставка/iu, ''),
       cameras: equipment.filter((item) => /камера/iu.test(item.name)).reduce((total, item) => total + item.count, 0),
-      mnp: equipment.reduce((total, {name, mode, count}) => {
-        const transfer = /MNP|МНП/iu.test(name + ' ' + mode);
-        const sim = /^(?:sim|сим)(?:[-‑\s]*карта)?(?:\s+МТС)?(?:\s*\((?:конвергент|дополнительная)\))?$/iu.test(name) &&
-          /^(?:новая|своя)\s+(?:sim|сим)(?:[-‑\s]*карта)?$/iu.test(mode);
-        return total + (transfer || sim ? count : 0);
+      mnp: equipment.reduce((total, {mode, count}) => {
+        const transfer = /^(?:переход\s+по\s+)?(?:MNP|МНП)$/iu.test(mode);
+        return total + (transfer ? count : 0);
       }, 0),
     };
   }
