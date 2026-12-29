@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Advisor — МТС, МГТС и Ростелеком
 // @namespace    adviser-providers
-// @version      1.0.128
+// @version      1.0.129
 // @match        https://adviser-new.101internet.ru/*
 // @match        https://stage.adviser-new.101internet.ru/*
 // @match        https://urmdf.ssl.mts.ru/new_order*
@@ -1623,7 +1623,7 @@
     return {
       name: ['lastname', 'firstname', 'secondname'].map((part) => value('input-order-client-' + part + '-input')).filter(Boolean).join(' '),
       mainPhone: normalizePhone(value('input-order-client-phone-input')),
-      phone: normalizePhone(value('input-order-client-add-phone-input')),
+      phone: normalizePhone(value('input-order-client-add-phone-input')).replace(/^\+7/u, ''),
       comment: value('order-comment-calculator-comment'),
       earliest: slotDate('1'),
       selected: slotDate(slot),
